@@ -11,6 +11,7 @@
 #include "settings.h"
 #include "ota_server.h"
 #include "wifi_station.h"
+#include "wifi_utils.h"
 #include "sd_card.h"
 #include "esp32_sd_music.h"
 #include "features/mcp_server_features.h"
@@ -33,7 +34,7 @@
 #include <arpa/inet.h>
 #include <font_awesome.h>
 #include "features/weather/weather_ui.h"
-#include "ml307_board.h"
+#include <at_modem.h>
 #define TAG "Application"
 
 
@@ -143,7 +144,39 @@ void Application::CheckNewVersion(Ota& ota) {
     int retry_delay = 10; // Initial retry delay is 10 seconds
 
     auto& board = Board::GetInstance();
+    auto& wifi_station = WifiStation::GetInstance();
+
+    /* Chi check version khi STA da co IP. Khong co WiFi thi DNS fail lien
+     * tuc va spam log; cho toi da ~2 phut (du cho user cau hinh WiFi qua
+     * console cm01), qua han thi bo qua - device van vao idle va dung
+     * binh thuong phan local (BT/WROOM, UART). */
+    for (int i = 0; i < 120 && !wifi_station.IsConnected(); ++i) {
+        vTaskDelay(pdMS_TO_TICKS(1000));
+    }
+    if (!wifi_station.IsConnected()) {
+        ESP_LOGW(TAG, "WiFi STA not connected, skip version check");
+        xEventGroupSetBits(event_group_, MAIN_EVENT_CHECK_NEW_VERSION_DONE);
+        return;
+    }
+
     while (true) {
+        /* Rot ket noi giua chung: doi reconnect (toi da ~60s) thay vi
+         * dem retry DNS fail. */
+        if (!wifi_station.IsConnected()) {
+            ESP_LOGW(TAG, "WiFi disconnected during version check, waiting for reconnect...");
+            bool back = false;
+            for (int i = 0; i < 60 && !back; ++i) {
+                vTaskDelay(pdMS_TO_TICKS(1000));
+                back = wifi_station.IsConnected();
+            }
+            if (!back) {
+                ESP_LOGW(TAG, "WiFi still down, skip version check");
+                xEventGroupSetBits(event_group_, MAIN_EVENT_CHECK_NEW_VERSION_DONE);
+                return;
+            }
+            continue;
+        }
+
         SetDeviceState(kDeviceStateActivating);
         auto display = board.GetDisplay();
         display->SetStatus(Lang::Strings::CHECKING_NEW_VERSION);
@@ -505,6 +538,62 @@ void Application::Start() {
     // Update the status bar immediately to show the network state
     display->UpdateStatusBar(true);
 
+    /* Bootstrap mang (assets/OTA/protocol) chay tren task rieng
+     * "ai_server": no cho STA co IP roi moi connect AI server. Nho vay
+     * device van idle ngay ca khi chua co WiFi - dung duoc phan local
+     * (BT/WROOM, UART console, cm01) va tu connect AI khi user them
+     * WiFi qua cm01 (TryConnect OK -> IsConnected() sang). */
+    xTaskCreate([](void* arg) {
+        ((Application*)arg)->AiServerConnectTask();
+        vTaskDelete(NULL);
+    }, "ai_server", 8192, this, 3, nullptr);
+
+    SetDeviceState(kDeviceStateIdle);
+}
+
+void Application::AiServerConnectTask() {
+    auto& wifi_station = WifiStation::GetInstance();
+    bool was_connected = false;
+
+    while (true) {
+        const bool connected = wifi_station.IsConnected();
+        /* Chi bao 1 lan moi khi STA co IP - offline thi im lang, khong
+         * in gi (WifiStation van am tham thu cac mang da luu). */
+        if (connected && !was_connected) {
+            UartConsole::Notify("STA connected '" + wifi_station.GetSsid() +
+                                "' IP " + wifi_station.GetIpAddress() +
+                                " - dang ket noi AI server...");
+            if (!media_enabled_) {
+                UartConsole::Notify("media OFF -> go 'AI: <cau hoi>' roi Enter de chat bang text");
+            }
+        }
+        was_connected = connected;
+
+        if (!connected) {
+            vTaskDelay(pdMS_TO_TICKS(1000));
+            continue;
+        }
+
+        /* Da tung bootstrap thanh cong thi protocol tu lo reconnect
+         * (MQTT timer / WS on-demand) - khong can chay lai OTA. Chi chay
+         * lai khi lan truoc chua xong (vd WiFi rot giua chung). */
+        if (!ai_server_ready_) {
+            StartAiServer();
+        }
+
+        /* Monitor: cho WiFi roi thi quay lai vong cho o tren. */
+        while (wifi_station.IsConnected()) {
+            vTaskDelay(pdMS_TO_TICKS(5000));
+        }
+    }
+}
+
+void Application::StartAiServer() {
+    auto& board = Board::GetInstance();
+    auto display = board.GetDisplay();
+    auto codec = board.GetAudioCodec();
+    auto& wifi_station = WifiStation::GetInstance();
+
     // Check for new assets version
     CheckAssetsVersion();
 
@@ -523,7 +612,6 @@ void Application::Start() {
     // Initialize the protocol
     display->SetStatus(Lang::Strings::LOADING_PROTOCOL);
 
-    auto& wifi_station = WifiStation::GetInstance();
     std::string ssid = "SSID: " + wifi_station.GetSsid();
     std::string ip_address = "IP: " + wifi_station.GetIpAddress();
     display->SetChatMessage("assistant", ssid.c_str());
@@ -673,6 +761,7 @@ void Application::Start() {
         }
     });
     bool protocol_started = protocol_->Start();
+    ai_server_ready_ = protocol_started;
 
     SystemInfo::PrintHeapStats();
     SetDeviceState(kDeviceStateIdle);
@@ -1959,8 +2048,8 @@ void Application::UpdateIdleDisplay() {
     auto& board = Board::GetInstance();
     card.network_icon = board.GetNetworkStateIcon();
     if (board.GetBoardType() == "wifi") {
-        auto& wifi_station = WifiStation::GetInstance();
-        card.rssi = wifi_station.GetRssi();
+        wifi_ap_record_t ap_info;
+        card.rssi = WifiStaGetApInfo(&ap_info) ? ap_info.rssi : 0;
     } else {
         AtModem* cellular_modem = static_cast<AtModem*>(board.GetNetwork());
         card.rssi = cellular_modem ? cellular_modem->GetCsq() : 0;

@@ -58,24 +58,23 @@ GND                --- GND
 ### Trường hợp A — thiết bị chưa có cấu hình WiFi (lần đầu)
 
 1. Cấp nguồn cho board.
-2. Thiết bị không tìm thấy SSID nào đã lưu → tự mở **AP cấu hình**, màn hình hiện
-   hướng dẫn và loa đọc "chế độ cấu hình WiFi".
-3. Trên điện thoại/máy tính, vào WiFi và chọn:
+2. Thiết bị **không** mở AP cấu hình (chế độ `TienHuyIoT-XXXX` đã bị xoá khỏi
+   firmware). Station WiFi vẫn chạy nền và sẽ tự kết nối khi SSID đã lưu xuất hiện.
+3. Cấu hình WiFi bằng console UART1 (xem Trường hợp D) hoặc menu `cm01`:
 
    ```
-   TienHuyIoT-XXXX        (XXXX = 2 byte cuối của MAC)
+   wifi <ssid> <password>
    ```
 
-4. Trình duyệt sẽ tự mở **captive portal**; nếu không, vào `http://192.168.4.1`.
-5. Chọn SSID nhà → nhập mật khẩu → **Connect/Save**.
-6. Thiết bị lưu vào NVS, tự khởi động lại và kết nối vào WiFi nhà.
+   Lệnh này lưu vào NVS rồi tự khởi động lại để kết nối.
 
-### Trường hợp B — đổi sang mạng WiFi khác
+### Trường hợp B — xoá WiFi đã lưu / đổi sang mạng khác
 
-- Nhấn giữ/nhấn **5 lần** nút **BOOT** (GPIO0) → thiết bị ghi cờ `force_ap`,
-  reboot và vào lại AP cấu hình như bước 2 ở trên.
-- Hoặc nhấn BOOT **1 lần** trong lúc màn hình còn ở trạng thái *starting* và
-  chưa kết nối được WiFi → cũng vào AP cấu hình.
+- Nhấn **5 lần** nút **BOOT** (GPIO0) → thiết bị **xoá toàn bộ WiFi đã lưu**,
+  reboot; sau đó cấu hình lại bằng `wifi <ssid> <password>` trên console.
+- Hoặc console: `wifi clear` (xoá + reboot) rồi `wifi <ssid> <password>`.
+- Đổi mạng khác không cần xoá: `wifi <ssid_moi> <password_moi>` ghi đè/thêm
+  vào danh sách đã lưu.
 
 ### Trường hợp C — đã có WiFi
 
@@ -92,15 +91,13 @@ firmware bằng trình duyệt.
 
 ### Trường hợp D — nhập SSID/password ngay trên console UART (không cần điện thoại)
 
-Console UART1 (GPIO21/GPIO14) có sẵn nhóm lệnh `wifi`, dùng được **cả khi thiết bị
-đang ở chế độ AP cấu hình** và **cả khi `media ON`**:
+Console UART1 (GPIO21/GPIO14) có sẵn nhóm lệnh `wifi`, dùng được **cả khi `media ON`**:
 
 | Lệnh | Tác dụng |
 |---|---|
 | `wifi` (hoặc `w`) | Xem đang kết nối hay không, IP, RSSI, và danh sách mạng đã lưu |
 | `wifi <ssid> <password>` | Lưu vào NVS rồi **tự khởi động lại** để kết nối |
 | `wifi scan` | Quét AP xung quanh: tên / kênh / RSSI / authmode |
-| `wifi ap` | Ghi cờ `force_ap` và reboot vào AP cấu hình `TienHuyIoT-XXXX` |
 | `wifi clear` | Xoá toàn bộ mạng đã lưu rồi reboot |
 
 Ví dụ (SSID/password giữ nguyên chữ hoa–thường, phân tách bằng dấu cách):
@@ -118,8 +115,9 @@ wifi scan
   phát **5 GHz** (ESP32-S3 chỉ có 2.4 GHz), **SSID ẩn**, hoặc kênh **12/13**
   (mặc định chip chỉ quét kênh 1–11 vì chưa set country code).
 
-> Nếu AP `TienHuyIoT-XXXX` không xuất hiện: kiểm tra board đã có firmware này chưa,
-> thử `pio device monitor` xem log khởi động, và chắc chắn không bấm BOOT liên tục.
+> Lệnh `wifi ap` (AP cấu hình `TienHuyIoT-XXXX`) đã bị xoá khỏi firmware —
+> gõ `wifi ap` chỉ in thông báo này. Nếu WiFi đã lưu không connect được,
+> kiểm tra log `pio device monitor` và router có đang phát 2.4 GHz không.
 
 ---
 

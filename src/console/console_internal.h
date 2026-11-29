@@ -35,6 +35,14 @@ bool PromptNumber(const char* prompt, int min, int max, int* out);
 /* Forward a command to the WROOM speaker over the Wi-Fi/TCP link. */
 bool SendToWroom(const std::string& command);
 
+/* Dump block map PSRAM heap (debug heap corrupt). An toan goi tu task
+ * bat ky; bo qua neu dang co dump khac chay. */
+void DumpPsramHeapMap();
+
+/* Poll UART RX khong block: true neu user vua go 'q'/'Q'/ESC — dung de huy
+ * cac vong cho dai (connect/scan A2DP). Cac ky tu khac bi bo qua. */
+bool ConsoleCancelRequested();
+
 /* RX flood guard (noisy/floating RX line or TX->RX loopback). */
 bool RxIsMuted();
 bool RxFloodDetected();

@@ -108,9 +108,18 @@ bool AudioStreamPlayer::StartStream(const std::string& source, AudioDecoderType 
     /* Launch source task */
     is_source_active_ = true;
 #if AUDIO_STREAM_STATIC_TASK_CREATION == 1
+    /* Stack source task PHAI o internal RAM: task nay goi HttpClient/TLS
+     * connect() -> lwIP tcp_isn assert !esp_ptr_external_ram(SP) -> panic
+     * khi stack nam trong PSRAM (da gap khi phat radio). 8 KB internal
+     * du khi AFE dang tat; neu khong du thi bo stream thay vi crash. */
     if (source_task_stack_ == nullptr) {
-        source_task_stack_ = (StackType_t*)heap_caps_malloc(AUDIO_SOURCE_TASK_STACK, MALLOC_CAP_SPIRAM);
-        assert(source_task_stack_ != nullptr);
+        source_task_stack_ = (StackType_t*)heap_caps_malloc(AUDIO_SOURCE_TASK_STACK, MALLOC_CAP_INTERNAL);
+        if (source_task_stack_ == nullptr) {
+            ESP_LOGE(TAG, "Thieu internal RAM cho source task stack (%u byte)",
+                     (unsigned)AUDIO_SOURCE_TASK_STACK);
+            is_source_active_ = false;
+            return false;
+        }
     }
     if (source_task_buffer_ == nullptr) {
         source_task_buffer_ = (StaticTask_t*)heap_caps_malloc(sizeof(StaticTask_t), MALLOC_CAP_INTERNAL);

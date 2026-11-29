@@ -2,6 +2,7 @@
 #include "board.h"
 #include "application.h"
 #include "settings.h"
+#include "wifi_station.h"
 
 #include <esp_log.h>
 #include <cstring>
@@ -19,6 +20,13 @@ MqttProtocol::MqttProtocol() {
             MqttProtocol* protocol = (MqttProtocol*)arg;
             auto& app = Application::GetInstance();
             if (app.GetDeviceState() == kDeviceStateIdle) {
+                /* Chua co STA: khong spam connect fail - hen lai sau.
+                 * Co WiFi tro lai thi timer nay se chay StartMqttClient. */
+                if (!WifiStation::GetInstance().IsConnected()) {
+                    esp_timer_start_once(protocol->reconnect_timer_,
+                                         MQTT_RECONNECT_INTERVAL_MS * 1000);
+                    return;
+                }
                 ESP_LOGI(TAG, "Reconnecting to MQTT server");
                 app.Schedule([protocol]() {
                     protocol->StartMqttClient(false);

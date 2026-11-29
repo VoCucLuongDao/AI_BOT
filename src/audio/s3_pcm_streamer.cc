@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <vector>
 
@@ -51,6 +52,18 @@ volatile bool s_stop_requested;
 volatile bool s_active;
 volatile bool s_paused;
 volatile bool s_drop_opus_data;   /* debug: encode nhung khong gui TCP */
+
+/* Chan doan stall: dem MicStep cham/tra 0 va SendPcmPacket cham, in ra
+ * moi ~5 s. Stall da gap: 'goi' dung yen 2-4 s trong khi send path khong
+ * bao gio EAGAIN -> can biet thoi gian ket trong MicStep (i2s read) hay
+ * send (mutex/TCP). */
+uint32_t s_dbg_mic_calls;
+uint32_t s_dbg_mic_zero;
+uint32_t s_dbg_mic_slow;      /* MicStep > 30 ms */
+int64_t  s_dbg_mic_max_us;
+uint32_t s_dbg_send_slow;     /* SendPcmPacket > 30 ms */
+int64_t  s_dbg_send_max_us;
+int64_t  s_dbg_last_us;
 
 /* Vung nho task stream cap 1 lan (PSRAM), ping-pong 2 slot de khong bao gio
  * dung lai buffer cua task vua ket thuc trong luc no con chay vai lenh cuoi. */
@@ -226,7 +239,26 @@ int MicStep(int16_t* mic_buf, PcmFifo& fifo) {
     return 1;
 }
 
+/* MicStep + ghi nhan thong ke stall (goi tu vong lap chinh). */
+int MicStepTimed(int16_t* mic_buf, PcmFifo& fifo) {
+    const int64_t t0 = esp_timer_get_time();
+    const int rc = MicStep(mic_buf, fifo);
+    const int64_t dt = esp_timer_get_time() - t0;
+    ++s_dbg_mic_calls;
+    if (rc == 0) {
+        ++s_dbg_mic_zero;
+    }
+    if (dt > 30000) {
+        ++s_dbg_mic_slow;
+        if (dt > s_dbg_mic_max_us) {
+            s_dbg_mic_max_us = dt;
+        }
+    }
+    return rc;
+}
+
 void RunMicStream() {
+    s_dbg_last_us = esp_timer_get_time();
     PcmFifo fifo;
     if (!fifo.Init(kFifoBytes)) {
         ESP_LOGE(TAG, "Khong cap phat duoc FIFO PCM %u byte",
@@ -330,6 +362,13 @@ void RunMicStream() {
     uint64_t bytes_sent = 0;
     bool failed = false;
     bool logged_first_frame = false;
+    /* Theo doi phien TCP toi WROOM: khi WROOM chu dong mat ket noi (WiFi
+     * chop / reboot) roi tu noi lai, decoder phia WROOM da stop -> phai
+     * gui lai OPUS_START truoc khi bom DATA tiep. Stream KHONG chet: van
+     * lay mic + encode theo nhip, frame trong luc mat link bi drop. */
+    uint32_t link_epoch = BtLink::ConnectionEpoch();
+    bool link_was_down = false;
+    int64_t link_down_since_us = 0;
     TickType_t next_wake = xTaskGetTickCount();
     /* Buffer encode khong dat tren stack: task nay da chiem stack cho
      * opus_encode alloca. */
@@ -369,7 +408,7 @@ void RunMicStream() {
     /* Prefill: doc mic toi khi FIFO du ~8 frame hoac 400 vong, jitter dau. */
     for (int i = 0; i < 400 && fifo.len < kOpusFramePcmBytes * 8 &&
                         !s_stop_requested; ++i) {
-        MicStep(mic_buf, fifo);
+        MicStepTimed(mic_buf, fifo);
     }
     ESP_LOGI(TAG, "Prefill %u byte PCM 24k mic, stack HWM=%u byte",
              static_cast<unsigned>(fifo.len),
@@ -380,6 +419,23 @@ void RunMicStream() {
      * encode doc thang tu do, chi Skip head - khong memcpy. Wrap quanh
      * cuoi buffer (~1 lan/2 s) hoac frame le thi moi qua opus_pcm. */
     auto drain_one_frame = [&]() -> bool {
+        /* TCP toi WROOM dang down: bo luon opus_encode (tiet kiem ~25%
+         * CPU0 trong suot outage co the keo dai phut) - mic van duoc doc
+         * vao FIFO o nhanh MicStep, frame PCM nay discard, pace 20ms ben
+         * duoi giu nhip de FIFO khong phinh. */
+        if (!s_drop_opus_data && !BtLink::WroomTcpConnected()) {
+            if (fifo.Contiguous() >= kOpusFramePcmBytes) {
+                fifo.Skip(kOpusFramePcmBytes);
+            } else {
+                fifo.Pop(reinterpret_cast<uint8_t*>(opus_pcm),
+                         kOpusFramePcmBytes);
+            }
+            if (!link_was_down) {
+                link_was_down = true;
+                link_down_since_us = esp_timer_get_time();
+                UartConsole::Notify("[PCM] MAT KET NOI WROOM - stream tam dung gui, cho noi lai...");
+            }
+        } else {
         int enc_len;
         if (fifo.Contiguous() >= kOpusFramePcmBytes) {
             enc_len = opus_encode(
@@ -408,10 +464,63 @@ void RunMicStream() {
         }
         /* Debug bisect: 'pcmtx drop' -> bo qua send TCP, chi encode. Dung
          * de tach thu pham heap corrupt giua duong lwIP/TCP va encoder. */
-        if (!s_drop_opus_data &&
-            !BtLink::SendPcmPacket(BT_LINK_MSG_OPUS_DATA, opus_out,
-                                   static_cast<size_t>(enc_len))) {
-            return false;
+        if (!s_drop_opus_data) {
+            if (!BtLink::WroomTcpConnected()) {
+                /* TCP dang down: van encode + pace, frame nay drop. */
+                if (!link_was_down) {
+                    link_was_down = true;
+                    link_down_since_us = esp_timer_get_time();
+                    UartConsole::Notify("[PCM] MAT KET NOI WROOM - stream tam dung gui, cho noi lai...");
+                }
+            } else {
+                const uint32_t epoch = BtLink::ConnectionEpoch();
+                if (epoch != link_epoch) {
+                    /* Session TCP moi: decoder WROOM da reset -> OPUS_START
+                     * lai, neu khong frame DATA bi bo "chua co OPUS_START".
+                     * Chi commit epoch SAU KHI START gui duoc: fail thi
+                     * frame sau lai thu, khong bao gio DATA truoc START. */
+                    BtLink::ResetOpusA2dpReady();
+                    if (BtLink::SendPcmPacket(BT_LINK_MSG_OPUS_START, opus_start,
+                                              sizeof(opus_start))) {
+                        link_epoch = epoch;
+                        link_was_down = false;
+                        const int64_t down_s = link_down_since_us > 0
+                            ? (esp_timer_get_time() - link_down_since_us) / 1000000
+                            : 0;
+                        char note[96];
+                        std::snprintf(note, sizeof(note),
+                                      "[PCM] WROOM TCP moi - da gui lai OPUS_START, stream tiep tuc (mat link %llds).",
+                                      static_cast<long long>(down_s));
+                        UartConsole::Notify(note);
+                    } else {
+                        /* TCP rot dung luc nay: khong giet stream, danh dau
+                         * down - frame sau se thu OPUS_START lai. */
+                        link_was_down = true;
+                        link_down_since_us = esp_timer_get_time();
+                    }
+                }
+                /* Chi bom DATA khi START da xong (epoch khop): tranh
+                 * DATA toi WROOM truoc OPUS_START -> bi bo. */
+                if (link_epoch == epoch) {
+                    const int64_t send_t0 = esp_timer_get_time();
+                    const bool pcm_sent =
+                        BtLink::SendPcmPacket(BT_LINK_MSG_OPUS_DATA, opus_out,
+                                              static_cast<size_t>(enc_len));
+                    const int64_t send_dt = esp_timer_get_time() - send_t0;
+                    if (send_dt > 30000) {
+                        ++s_dbg_send_slow;
+                        if (send_dt > s_dbg_send_max_us) {
+                            s_dbg_send_max_us = send_dt;
+                        }
+                    }
+                    if (!pcm_sent && BtLink::WroomTcpConnected()) {
+                        /* TCP van up ma send loi -> loi that, huy stream
+                         * nhu cu. Neu TCP vua rot thi frame sau di nhanh
+                         * link_was_down. */
+                        return false;
+                    }
+                }
+            }
         }
         if (!logged_first_frame) {
             /* Do sau stack thuc te cua opus_encode. */
@@ -424,6 +533,7 @@ void RunMicStream() {
         }
         ++packets;
         bytes_sent += static_cast<uint64_t>(enc_len);
+        }
         /* 1 frame = 20 ms audio. vTaskDelayUntil ngu that su theo tick;
          * neu tre qua (WiFi/encode) thi bo qua phan bu de khong burst. */
         vTaskDelayUntil(&next_wake, kFrameTicks);
@@ -457,7 +567,22 @@ void RunMicStream() {
             vTaskDelay(pdMS_TO_TICKS(2));
             continue;
         }
-        MicStep(mic_buf, fifo);
+        MicStepTimed(mic_buf, fifo);
+
+        /* Debug stall 5 s/lan: mic_* = so lan doc mic cham/tra rong,
+         * send_* = SendPcmPacket cham. Phan biet stall do I2S hay TCP. */
+        const int64_t now_us = esp_timer_get_time();
+        if (now_us - s_dbg_last_us >= 5000000) {
+            s_dbg_last_us = now_us;
+            ESP_LOGI(TAG,
+                     "dbg: mic %u lan (%u rong, %u cham>%ldms max), send cham %u (max %ldms)",
+                     (unsigned)s_dbg_mic_calls, (unsigned)s_dbg_mic_zero,
+                     (unsigned)s_dbg_mic_slow, (long)(s_dbg_mic_max_us / 1000),
+                     (unsigned)s_dbg_send_slow, (long)(s_dbg_send_max_us / 1000));
+            s_dbg_mic_calls = s_dbg_mic_zero = s_dbg_mic_slow = 0;
+            s_dbg_send_slow = 0;
+            s_dbg_mic_max_us = s_dbg_send_max_us = 0;
+        }
     }
 
     if (failed || s_stop_requested) {

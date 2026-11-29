@@ -121,6 +121,11 @@ CONFIG_SPIRAM_SPEED_40M=y
 # thuong; cac doan bat buoc khi flash operation tu dong o IRAM.
 CONFIG_SPIRAM_FETCH_INSTRUCTIONS=y
 CONFIG_SPIRAM_RODATA=y
+# ECC MSPI phan cung tren bus SPI1: sua bit-error cua transaction PSRAM
+# (16->17). Heap metadata corrupt quan sat duoc nam TRONG PSRAM ->
+# bit-error phia PSRAM cung gop phan gay errata IDFGH-17930. Doi gia:
+# mat 1/16 dung luong PSRAM (8MB -> 7.5MB, van du).
+CONFIG_SPIRAM_ECC_ENABLE=y
 CONFIG_SPIRAM_MALLOC_ALWAYSINTERNAL=1024
 CONFIG_SPIRAM_MALLOC_RESERVE_INTERNAL=65536
 CONFIG_SPIRAM_MEMTEST=y
@@ -171,12 +176,13 @@ CONFIG_FATFS_FS_LOCK=4
 # ----------------------------------------------------------------------------
 CONFIG_BOARD_TYPE_XIAOZHI_AI_IOT_VIETNAM_ES3N28P_LCD_2_8=y
 
-# SD card on SDMMC (4-bit)
-CONFIG_SD_CARD_ENABLE=y
-CONFIG_SD_CARD_MMC_INTERFACE=y
+# SD card: san pham khong dung -> tat han, khoi mount /sdcard luc boot
+# (train timeout ~20ms + log loi ESP_ERR_TIMEOUT moi lan khoi dong).
+CONFIG_SD_CARD_ENABLE=n
+# CONFIG_SD_CARD_MMC_INTERFACE is not set
 
-# Touch panel (FT6236G)
-CONFIG_TOUCH_PANEL_ENABLE=y
+# Touch panel (FT6236G) - LCD/touch khong su dung tren san pham nay
+CONFIG_TOUCH_PANEL_ENABLE=n
 
 # FATFS tweaks requested by the board config
 CONFIG_FATFS_LFN_HEAP=y

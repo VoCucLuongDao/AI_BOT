@@ -169,6 +169,7 @@ void HeapWatchdogTask(void*) {
                  * corrupt se lo ra (size -> doan allocation nao). */
                 if (i == 1) {
                     heap_caps_print_heap_info(MALLOC_CAP_SPIRAM);
+                    console::DumpPsramHeapMap();
                 }
             } else if (ok) {
                 reported[i] = false;
@@ -178,6 +179,67 @@ void HeapWatchdogTask(void*) {
 }
 
 }  // namespace
+
+namespace console {
+
+/* Dump toan bo block cua PSRAM heap (data ptr + size + used/free).
+ * Dung khi heap corrupt: 'CORRUPT HEAP: Bad head at 0x...' cho dia chi header
+ * block; block phia truoc no trong map thuong la buffer vua ghi tran sang ->
+ * doan duoc allocation pham nhan. Header multi_heap ~8B truoc data ptr.
+ * LUU Y: KHONG duoc printf trong walker callback - heap_caps_walk giu lock
+ * heap, vfprintf -> malloc -> deadlock/abort (da gap). Thu thap vao mang
+ * static roi in SAU khi walk xong. */
+constexpr int kHeapMapMaxBlocks = 768;
+struct HeapMapBlock {
+    void* ptr;
+    size_t size;
+    bool used;
+};
+struct HeapMapState {
+    HeapMapBlock blocks[kHeapMapMaxBlocks];
+    int n;
+    bool overflow;
+};
+
+bool HeapMapWalkCb(walker_heap_into_t heap, walker_block_info_t blk,
+                   void* user_data) {
+    (void)heap;
+    auto* st = static_cast<HeapMapState*>(user_data);
+    if (st->n < kHeapMapMaxBlocks) {
+        st->blocks[st->n].ptr = blk.ptr;
+        st->blocks[st->n].size = blk.size;
+        st->blocks[st->n].used = blk.used;
+    } else {
+        st->overflow = true;
+    }
+    ++st->n;
+    return true;
+}
+
+void DumpPsramHeapMap() {
+    /* Guard don gian: 2 caller (watchdog + lenh heapmap) khong chay cung
+     * luc trong thuc te; bo qua neu dang dump do. */
+    static volatile bool s_busy = false;
+    if (s_busy) {
+        return;
+    }
+    s_busy = true;
+    static HeapMapState st;   /* ~12 KB .bss: tranh malloc khi heap hong */
+    st.n = 0;
+    st.overflow = false;
+    heap_caps_walk(MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT, HeapMapWalkCb, &st);
+    const int shown = st.n < kHeapMapMaxBlocks ? st.n : kHeapMapMaxBlocks;
+    for (int i = 0; i < shown; ++i) {
+        Print("heapmap %3d: data=%p size=%6u %s", i, st.blocks[i].ptr,
+              static_cast<unsigned>(st.blocks[i].size),
+              st.blocks[i].used ? "USED" : "free");
+    }
+    Print("heapmap: %d blocks%s", st.n,
+          st.overflow ? " (cat bot, >768)" : "");
+    s_busy = false;
+}
+
+}  // namespace console
 
 void UartConsole::PrintAiReply(const std::string& text) {
     console::Print("AI: %s", text.c_str());
@@ -243,10 +305,9 @@ void UartConsole::Start(Application* app) {
           (int)CONSOLE_UART_BAUD_RATE, (int)CONSOLE_UART_TX_PIN, (int)CONSOLE_UART_RX_PIN);
     console::Print(" media: %s", app->IsMediaEnabled() ? "ON (voice)" : "OFF (UART text)");
     console::Print(" wifi:  go 'wifi <ssid> <password>' de luu WiFi, 'wifi' de xem trang thai");
-    console::Print(" go 'help' de xem lenh, 'media off' de chat bang text");
+    console::Print(" go 'help' de xem lenh");
     console::Print("================================");
-
-    if (!app->IsMediaEnabled()) {
-        console::Print("media OFF -> go 'AI: <cau hoi>' roi Enter de chat bang text");
-    }
+    /* Hint "go 'AI:'" KHONG in o day: khi chua co STA thi khong giao tiep
+     * AI server duoc - dong do chi hien sau khi STA connect that (xem
+     * Application::AiServerConnectTask). */
 }

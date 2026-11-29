@@ -29,7 +29,6 @@ set(SOURCES "audio/audio_codec.cc"
             "features/weather/weather_service.cc"
             "features/weather/weather_ui.cc"
             "display/display.cc"
-            "display/lcd_touch.cc"
             "display/lcd_display.cc"
             "display/oled_display.cc"
             "display/lvgl_display/lvgl_display.cc"
@@ -86,19 +85,13 @@ endfunction()
 set(BUILTIN_TEXT_FONT font_puhui_14_1)
 set(BUILTIN_ICON_FONT font_awesome_14_1)
 
-# Add board files according to BOARD_TYPE
+# Board sources live in boards/common/ (single-board project)
 # Set default assets if the board uses partition table V2
-# Chi con 1 board duy nhat trong project: xiaozhi-ai-iot-vietnam-es3n28p-lcd-2.8
+# Board duy nhat: xiaozhi-ai-iot-vietnam-es3n28p-lcd-2.8
 set(BOARD_TYPE "xiaozhi-ai-iot-vietnam-es3n28p-lcd-2.8")
 set(BUILTIN_TEXT_FONT font_puhui_basic_20_4)
 set(BUILTIN_ICON_FONT font_awesome_20_4)
 set(DEFAULT_EMOJI_COLLECTION twemoji_32)
-
-file(GLOB BOARD_SOURCES
-    ${CMAKE_CURRENT_SOURCE_DIR}/boards/${BOARD_TYPE}/*.cc
-    ${CMAKE_CURRENT_SOURCE_DIR}/boards/${BOARD_TYPE}/*.c
-)
-list(APPEND SOURCES ${BOARD_SOURCES})
 
 # Select audio processor according to Kconfig
 if(CONFIG_USE_AUDIO_PROCESSOR)
@@ -229,7 +222,7 @@ if(CONFIG_IDF_TARGET_ESP32)
                              "audio/codecs/es8388_audio_codec.cc"
                              "audio/codecs/es8389_audio_codec.cc"
                              "led/gpio_led.cc"
-                             "${CMAKE_CURRENT_SOURCE_DIR}/boards/common/esp32_camera.cc"
+                             
                             "display/lvgl_display/jpg/image_to_jpeg.cpp"
                              )
 endif()

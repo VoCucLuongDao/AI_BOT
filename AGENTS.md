@@ -124,6 +124,13 @@ Key dependencies include:
 - Assets are embedded during build process
 - PSRAM is required for proper operation
 - AFE wake word is used by default for ESP32-S3
+- **LCD/touch removed**: the ES3N28P 2.8" LCD (ILI9341 + FT6236) is not used.
+  `GetDisplay()` returns `NoDisplay`; all `esp_lcd_*` panel drivers, touch
+  drivers and `components/` were removed from `src/idf_component.yml`,
+  `CONFIG_TOUCH_PANEL_ENABLE=n`. LVGL + `src/display/*` sources are kept
+  because display-agnostic features (music UI, QR, weather) still compile
+  against them. To re-enable a screen, restore the drivers in
+  `idf_component.yml` and the LCD init code (see git history).
 
 ## Embedded Assets (important)
 

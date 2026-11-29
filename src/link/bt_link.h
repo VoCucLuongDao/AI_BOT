@@ -14,6 +14,10 @@
 #define BT_LINK_VERSION       2
 #define BT_LINK_TEXT_LEN      192
 #define BT_LINK_PCM_CHUNK_LEN 512
+/* OPUS_DATA di UDP toi port co dinh nay tren WROOM (real-time, tranh
+ * TCP window/retransmit/desync tren radio chung WiFi+BT). Command/
+ * status/OPUS_START/END van di TCP. Phai dong bo bt_link.h WROOM. */
+#define BT_LINK_UDP_PORT      3334
 
 typedef enum {
     BT_LINK_MSG_COMMAND = 1,

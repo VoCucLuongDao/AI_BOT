@@ -104,6 +104,20 @@ void PrintInline(const char* text) {
     ConsoleWrite(text, std::strlen(text));
 }
 
+/* Doc non-blocking UART RX trong luc cho event dai (connect/scan A2DP).
+ * 'q'/'Q'/ESC = yeu cau huy; cac byte khac bi bo qua (FIFO 128B, go nhanh
+ * cung khong tran). */
+bool ConsoleCancelRequested() {
+    uint8_t ch = 0;
+    bool cancel = false;
+    while (uart_read_bytes(CONSOLE_UART_NUM, &ch, 1, 0) == 1) {
+        if (ch == 'q' || ch == 'Q' || ch == 0x1B) {
+            cancel = true;
+        }
+    }
+    return cancel;
+}
+
 /* Doc 1 dong tu console UART, echo lai tung ky tu.
  * Tra ve false khi het thoi gian cho hoac gap loi UART. */
 bool ReadConsoleLine(std::string* out, int timeout_ms) {
@@ -142,7 +156,7 @@ bool ReadConsoleLine(std::string* out, int timeout_ms) {
                 ConsoleWrite("\b \b", 3);
             }
         } else if (ch >= 0x20) {
-            if (out->size() < 32) {
+            if (out->size() < 64) {   /* password WiFi toi da 64 ky tu */
                 out->push_back(static_cast<char>(ch));
                 ConsoleWrite(reinterpret_cast<const char*>(&ch), 1);
             }
@@ -154,7 +168,8 @@ bool ReadConsoleLine(std::string* out, int timeout_ms) {
     return false;
 }
 
-/* Hoi 1 so nguyen trong khoang [min, max]. Enter = huy (tra ve false). */
+/* Hoi 1 so nguyen trong khoang [min, max]. Enter hoac 'q'/'quit' = huy
+ * (tra ve false) -> quay ve menu chinh. */
 bool PromptNumber(const char* prompt, int min, int max, int* out) {
     for (;;) {
         PrintInline(prompt);
@@ -163,7 +178,8 @@ bool PromptNumber(const char* prompt, int min, int max, int* out) {
             return false;
         }
         line = Trim(line);
-        if (line.empty()) {
+        const std::string lower = ToLowerCopy(line);
+        if (line.empty() || lower == "q" || lower == "quit") {
             return false;
         }
 

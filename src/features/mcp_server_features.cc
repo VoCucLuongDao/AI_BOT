@@ -14,6 +14,7 @@
 #include "esp32_sd_music.h"
 #include "features/video/video_player.h"
 #include "wifi_station.h"
+#include "wifi_utils.h"
 #include "system_info.h"
 #include "display.h"
 #include "features/QRCode/qrcode_display.h"
@@ -47,12 +48,13 @@ void McpFeatureTools::RegisterIp2QrCodeTool(std::function<void(bool)> overlay_cb
             cJSON* json = cJSON_CreateObject();
             cJSON_AddBoolToObject(json, "connected", wifi_station.IsConnected());
 
-            if (wifi_station.IsConnected()) {
+            wifi_ap_record_t ap_info;
+            if (WifiStaGetApInfo(&ap_info)) {
                 std::string ip_address = wifi_station.GetIpAddress();
                 cJSON_AddStringToObject(json, "ip_address", ip_address.c_str());
                 cJSON_AddStringToObject(json, "ssid", wifi_station.GetSsid().c_str());
-                cJSON_AddNumberToObject(json, "rssi", wifi_station.GetRssi());
-                cJSON_AddNumberToObject(json, "channel", wifi_station.GetChannel());
+                cJSON_AddNumberToObject(json, "rssi", ap_info.rssi);
+                cJSON_AddNumberToObject(json, "channel", ap_info.primary);
                 cJSON_AddStringToObject(json, "mac_address", SystemInfo::GetMacAddress().c_str());
                 cJSON_AddStringToObject(json, "status", "connected");
 

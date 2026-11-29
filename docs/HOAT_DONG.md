@@ -90,10 +90,11 @@ flowchart TD
     J --> K["board.StartNetwork()"]
 
     K --> K1{"Có SSID đã lưu?"}
-    K1 -- Không / giữ BOOT --> K2["EnterWifiConfigMode()<br/>AP + web cấu hình<br/>state = WifiConfiguring"]
-    K1 -- Có --> K3["WifiStation: scan → connect<br/>(notification trên LCD)"]
+    K1 -- Có --> K3["WifiStation: scan → connect<br/>(notification trên LCD)<br/>timeout 60s → station vẫn scan nền"]
+    K1 -- Không --> K4["Station chạy nền, chờ cấu hình<br/>bằng console 'wifi <ssid> <pw>'"]
 
-    K2 --> L
+    K3 --> L
+    K4 --> L
     K3 --> L["Đăng ký MCP tool mạng (IP→QR)<br/>InitMusic() / InitRadio() / SD card"]
     L --> M["CheckAssetsVersion()"]
     M --> N["CheckNewVersion(ota)<br/>→ activation / upgrade"]
@@ -121,10 +122,6 @@ Nguồn: `src/device_state.h`, `Application::SetDeviceState()`.
 ```mermaid
 stateDiagram-v2
     [*] --> Starting
-    Starting --> WifiConfiguring: chưa có WiFi / giữ BOOT
-    WifiConfiguring --> Idle: cấu hình xong
-    WifiConfiguring --> AudioTesting: nhấn nút (test mic/loa)
-    AudioTesting --> WifiConfiguring: nhấn lần nữa
     Starting --> Idle: protocol Start() thành công
     Starting --> Activating: cần kích hoạt / nhập mã
 

@@ -237,6 +237,10 @@ private:
 
     bool has_server_time_ = false;
     bool aborted_ = false;
+    /* AI server bootstrap (OTA + protocol) da chay thanh cong 1 lan.
+     * false = WiFi tung roi truoc khi xong -> se chay lai o phien online
+     * tiep theo. */
+    bool ai_server_ready_ = false;
     int clock_ticks_ = 0;
     /* Activation code currently shown on screen; printed on the UART console
      * too so the device can be bound without looking at the LCD. */
@@ -274,6 +278,10 @@ private:
     void OnWakeWordDetected();
     void CheckNewVersion(Ota& ota);
     void CheckAssetsVersion();
+    /* Task rieng: cho STA co IP roi moi bootstrap AI server (assets/OTA/
+     * protocol). Chua co WiFi -> device van idle, dung phan local. */
+    void AiServerConnectTask();
+    void StartAiServer();
     void ShowActivationCode(const std::string& code, const std::string& message);
     void SetListeningMode(ListeningMode mode);
 

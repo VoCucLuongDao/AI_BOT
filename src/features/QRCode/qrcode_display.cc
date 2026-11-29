@@ -49,6 +49,13 @@ QRCodeDisplay::~QRCodeDisplay() {
 bool QRCodeDisplay::Show(const std::string& url, const std::string& display_text) {
     if (url.empty()) return false;
 
+    /* Khong co LCD/LVGL (NoDisplay): esp_lvgl_port chua init nen
+     * lvgl_port_lock() trong callback se assert -> panic. Bo qua som. */
+    if (lv_display_get_default() == nullptr) {
+        ESP_LOGW(TAG, "No LVGL display - bo qua hien QR code");
+        return false;
+    }
+
     // Use a local flag to capture whether the callback succeeded
     bool render_ok = false;
     const std::string text_copy = display_text;
