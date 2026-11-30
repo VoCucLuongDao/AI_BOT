@@ -6,6 +6,8 @@
 
 #include <driver/gpio.h>
 #include <esp_timer.h>
+#include <array>
+#include <mutex>
 #include <vector>
 
 /* Codec audio chon dong: mic INMP441 tren I2S0 (BCLK/WS/DIN rieng), loa
@@ -39,6 +41,8 @@ public:
     bool SetAudioOutputType(AudioOutputType type) override;
     AudioInputType GetAudioInputType() const override;
     AudioOutputType GetAudioOutputType() const override;
+    bool IsOutputReady() const override;
+    size_t GetMicWaveform(int16_t* samples, size_t capacity) const override;
 
     bool ForwardCompressedPacket(const std::vector<uint8_t>& opus_packet,
                                  int sample_rate) override;
@@ -56,6 +60,7 @@ private:
     void SyncTxLocked();
     float LinearInputGain() const;
     int WriteI2sLocked(const int16_t* data, int samples);
+    void StoreMicWaveform(const int16_t* samples, size_t count);
 
     Pins pins_;
     mutable portMUX_TYPE mutex_ = portMUX_INITIALIZER_UNLOCKED;
@@ -96,6 +101,12 @@ private:
      * access PSRAM la co hoi corrupt flash/PSRAM bus; giam traffic nong. */
     int32_t* rx_scratch_ = nullptr;
     size_t rx_scratch_size_ = 0;   /* so phan tu int32 */
+    static constexpr size_t kMicWaveformSize = 128;
+    mutable std::mutex waveform_mutex_;
+    std::array<int16_t, kMicWaveformSize> mic_waveform_{};
+    size_t mic_waveform_head_ = 0;
+    size_t mic_waveform_count_ = 0;
+    uint8_t mic_waveform_decimator_ = 0;
 };
 
 #endif // _SELECTABLE_AUDIO_CODEC_H

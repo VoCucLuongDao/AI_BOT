@@ -5,7 +5,26 @@ description: Espressif audio encoder and decoder
 issues: https://github.com/espressif/esp-adf/issues
 repository: git://github.com/espressif/esp-adf-libs.git
 repository_info:
-  commit_sha: 79c1769556c2e166f3f0ef3b6424e38d7069539e
+  commit_sha: f9110cbb471b4017b0faf9bd48fcac84c61ecb6d
   path: esp_audio_codec
+tags:
+- multimedia
+- audio_codec
+- encoder
+- decoder
+- mp3
+- aac
+- amr
+- flac
+- wav
+- m4a
+- opus
+- pcm
+- adpcm
+- sbc
+- lc3
+- alac
+- g711
+- vorbis
 url: https://github.com/espressif/esp-adf-libs/tree/master/esp_audio_codec
-version: 2.3.0
+version: 2.6.2

@@ -3,6 +3,7 @@
 #include "display.h"
 #include "system_info.h"
 #include "audio_codec.h"
+#include "audio/s3_pcm_streamer.h"
 #include "mqtt_protocol.h"
 #include "websocket_protocol.h"
 #include "assets/lang_config.h"
@@ -12,29 +13,16 @@
 #include "ota_server.h"
 #include "wifi_station.h"
 #include "wifi_utils.h"
-#include "sd_card.h"
-#include "esp32_sd_music.h"
 #include "features/mcp_server_features.h"
 #include "features/music/audio_stream_player.h"
-#include "lcd_display.h"
-#include "oled_display.h"
-#include "lvgl_theme.h"
-#include "features/music/music_visualizer.h"
-#include "features/spectrum/spectrum_manager.h"
-#include "features/video/video_player.h"
-#include "features/mp4/mp4_player.h"
-#include "features/QRCode/qrcode_display.h"
-#include "uart_console.h"
-#include <esp_lvgl_port.h>
+#include "web/web_console.h"
+#include "web/web_server.h"
 #include <cmath>
 #include <cstring>
 #include <esp_log.h>
 #include <cJSON.h>
 #include <driver/gpio.h>
 #include <arpa/inet.h>
-#include <font_awesome.h>
-#include "features/weather/weather_ui.h"
-#include <at_modem.h>
 #define TAG "Application"
 
 
@@ -271,14 +259,14 @@ void Application::ShowActivationCode(const std::string& code, const std::string&
     Alert(Lang::Strings::ACTIVATION, message.c_str(), "link", Lang::Sounds::OGG_ACTIVATION);
 
     activation_code_ = code;
-    UartConsole::Notify("================================");
-    UartConsole::Notify("Ma kich hoat: " + code);
+    web_console::Notify("================================");
+    web_console::Notify("Ma kich hoat: " + code);
     if (!message.empty()) {
-        UartConsole::Notify(message);
+        web_console::Notify(message);
     }
-    UartConsole::Notify("Nhap ma nay trong muc them thiet bi tren xiaozhi.me (hoac console cua server).");
-    UartConsole::Notify("o day cho den khi kich hoat xong, khi do text chat moi chay duoc.");
-    UartConsole::Notify("================================");
+    web_console::Notify("Nhap ma nay trong muc them thiet bi tren xiaozhi.me (hoac console cua server).");
+    web_console::Notify("o day cho den khi kich hoat xong, khi do text chat moi chay duoc.");
+    web_console::Notify("================================");
 
     for (const auto& digit : code) {
         auto it = std::find_if(digit_sounds.begin(), digit_sounds.end(),
@@ -295,6 +283,7 @@ void Application::Alert(const char* status, const char* message, const char* emo
     display->SetStatus(status);
     display->SetEmotion(emotion);
     display->SetChatMessage("system", message);
+    web_console::Notify(message);
     if (!sound.empty()) {
         audio_service_.PlaySound(sound);
     }
@@ -323,11 +312,10 @@ void Application::ToggleChatState() {
         return;
     }
 
-    if (!media_enabled_) {
-        // Media disabled -> voice interaction is not available at all.
-        ESP_LOGW(TAG, "Media disabled (UART text mode), button voice chat ignored");
+    if (!mic_enabled_) {
+        ESP_LOGW(TAG, "Microphone disabled; button voice chat ignored");
         Schedule([this]() {
-            Board::GetInstance().GetDisplay()->ShowNotification("MEDIA OFF: go text qua UART", 3000);
+            Board::GetInstance().GetDisplay()->ShowNotification("Mic dang tat", 3000);
         });
         return;
     }
@@ -371,10 +359,10 @@ void Application::StartListening() {
         return;
     }
 
-    if (!media_enabled_) {
-        ESP_LOGW(TAG, "Media disabled (UART text mode), StartListening ignored");
+    if (!mic_enabled_) {
+        ESP_LOGW(TAG, "Microphone disabled; StartListening ignored");
         Schedule([this]() {
-            Board::GetInstance().GetDisplay()->ShowNotification("MEDIA OFF: go text qua UART", 3000);
+            Board::GetInstance().GetDisplay()->ShowNotification("Mic dang tat", 3000);
         });
         return;
     }
@@ -438,17 +426,14 @@ void Application::Start() {
     // Print board name/version info
     display->SetChatMessage("system", SystemInfo::GetUserAgent().c_str());
 
-#if (0) // Test QR code display
-    qrcode::QRCodeDisplay::GetInstance().Show("http://192.168.1.100/ota", "192.168.1.100/ota");
-    return;
-#endif
-
-    /* Media mode (mic + speaker). Persisted so the choice survives a reboot. */
+    /* Preserve legacy microphone preference while migrating to its own setting. */
     {
-        Settings media_settings("media", false);
-        media_enabled_ = media_settings.GetBool("false", false);
+        Settings mic_settings("mic", false);
+        Settings legacy_settings("media", false);
+        mic_enabled_ = mic_settings.GetBool(
+            "enabled", legacy_settings.GetBool("enabled", false));
     }
-    ESP_LOGI(TAG, "Media mode: %s", media_enabled_ ? "ENABLED (voice)" : "DISABLED (UART text)");
+    ESP_LOGI(TAG, "Microphone: %s", mic_enabled_ ? "enabled" : "disabled");
 
     /* Setup the audio service */
     auto codec = board.GetAudioCodec();
@@ -461,7 +446,7 @@ void Application::Start() {
     }
 #endif
     audio_service_.Start();
-    audio_service_.SetMediaEnabled(media_enabled_);
+    audio_service_.SetMicEnabled(mic_enabled_);
     // codec->SetOutputVolume(10);
 
     AudioServiceCallbacks callbacks;
@@ -485,55 +470,21 @@ void Application::Start() {
     /* Start the clock timer to update the status bar */
     esp_timer_start_periodic(clock_timer_handle_, 1000000);
 
-    // Text console on UART0: available from boot so the user can switch modes
-    // ('media on' / 'media off') while the device is still connecting.
-    UartConsole::Start(this);
-
-    /* Wait for the network to be ready */
+    /* Wait for the network to be ready - can httpd/lwip truoc web_server */
     board.StartNetwork();
 
-#ifdef CONFIG_WEATHER_IDLE_DISPLAY_ENABLE
-    // Start the independent weather idle display task after network is ready
-    StartWeatherIdleTask();
-#endif
-
-    // Register network tool — pass overlay callback so the QR canvas can
-    // hide/restore the host display's normal UI while it is visible.
-    // SetMediaOverlayActive is virtual: works for both LCD and OLED.
-    McpFeatureTools::RegisterIp2QrCodeTool([display](bool active) {
-        display->SetMediaOverlayActive(active);
-    });
+    /* Web console + HTTP server: thay UART console cu. web_server::Start()
+     * cung khoi dong BtLink (SoftAP AI_BOT + TCP :3333 cho WROOM) va heap
+     * watchdog nam trong web_console::Init(). Chay sau StartNetwork de
+     * lwip san sang, tranh crash httpd_start. */
+    web_console::Init();
+    if (web_server::Start() != ESP_OK) {
+        ESP_LOGE(TAG, "web_server::Start failed - khong co web UI");
+    }
 
     // Initialize media components and register their MCP tools
     InitMusic();
     InitRadio();
-
-#ifdef CONFIG_SD_CARD_ENABLE
-    auto sd_card = board.GetSdCard();
-    if (sd_card != nullptr) {
-        if (sd_card->Initialize() == ESP_OK) {
-            ESP_LOGI(TAG, "SD card mounted successfully");
-            InitSdMusic();
-
-#if (0) // Test video playback avi video from SD card
-            InitVideo();
-            PlayVideo("/sdcard/videos/video_15s.avi");
-            vTaskDelay(pdMS_TO_TICKS(16000)); // Play for 15 seconds
-#endif
-#if (0) // Test video playback mp4 video from SD card
-            InitMp4Video();
-            if (PlayMp4Video("/sdcard/videos/video_30s.mp4")) {
-                ESP_LOGI(TAG, "Playing MP4 video");
-                vTaskDelay(pdMS_TO_TICKS(31000)); // Play for 31 seconds
-            } else {
-                ESP_LOGE(TAG, "Failed to play MP4 video");
-            }
-#endif
-        } else {
-            ESP_LOGW(TAG, "Failed to mount SD card");
-        }
-    }
-#endif
 
     // Update the status bar immediately to show the network state
     display->UpdateStatusBar(true);
@@ -560,12 +511,10 @@ void Application::AiServerConnectTask() {
         /* Chi bao 1 lan moi khi STA co IP - offline thi im lang, khong
          * in gi (WifiStation van am tham thu cac mang da luu). */
         if (connected && !was_connected) {
-            UartConsole::Notify("STA connected '" + wifi_station.GetSsid() +
+            web_console::Notify("STA connected '" + wifi_station.GetSsid() +
                                 "' IP " + wifi_station.GetIpAddress() +
                                 " - dang ket noi AI server...");
-            if (!media_enabled_) {
-                UartConsole::Notify("media OFF -> go 'AI: <cau hoi>' roi Enter de chat bang text");
-            }
+            web_console::Notify("Text chat is available from the web UI.");
         }
         was_connected = connected;
 
@@ -601,13 +550,9 @@ void Application::StartAiServer() {
     Ota ota;
     CheckNewVersion(ota);
 
-    // Start the OTA server
-    auto& ota_server = ota::OtaServer::GetInstance();
-    if (ota_server.Start() == ESP_OK) {
-        ESP_LOGI(TAG, "OTA server started successfully");
-    } else {
-        ESP_LOGE(TAG, "Failed to start OTA server");
-    }
+    // OTA routes da duoc attach vao web_server::Start() (share httpd :80).
+    // Khong start OTA server rieng de tranh port conflict.
+    ESP_LOGI(TAG, "OTA routes attached to web server");
 
     // Initialize the protocol
     display->SetStatus(Lang::Strings::LOADING_PROTOCOL);
@@ -640,10 +585,9 @@ void Application::StartAiServer() {
         last_error_message_ = message;
         xEventGroupSetBits(event_group_, MAIN_EVENT_ERROR);
     });
-    protocol_->OnIncomingAudio([this](std::unique_ptr<AudioStreamPacket> packet) {
-        // Media disabled -> text-only mode: drop the TTS audio (subtitles still
-        // arrive as JSON and are printed on the UART console).
-        if (media_enabled_ && device_state_ == kDeviceStateSpeaking) {
+    protocol_->OnIncomingAudio([this, codec](std::unique_ptr<AudioStreamPacket> packet) {
+        if (codec->IsOutputReady() &&
+            device_state_ == kDeviceStateSpeaking) {
             audio_service_.PushPacketToDecodeQueue(std::move(packet));
         }
     });
@@ -657,6 +601,8 @@ void Application::StartAiServer() {
     protocol_->OnAudioChannelClosed([this, &board]() {
         board.SetPowerSaveMode(true);
         Schedule([this]() {
+            text_query_pending_ = false;
+            text_query_active_ = false;
             auto display = Board::GetInstance().GetDisplay();
             display->SetChatMessage("system", "");
             SetDeviceState(kDeviceStateIdle);
@@ -670,17 +616,24 @@ void Application::StartAiServer() {
             if (strcmp(state->valuestring, "start") == 0) {
                 Schedule([this]() {
                     aborted_ = false;
+                    text_query_pending_ = false;
                     if (device_state_ == kDeviceStateIdle || device_state_ == kDeviceStateListening) {
                         SetDeviceState(kDeviceStateSpeaking);
                     }
                 });
             } else if (strcmp(state->valuestring, "stop") == 0) {
                 Schedule([this]() {
+                    text_query_pending_ = false;
+                    if (text_query_active_) {
+                        text_query_active_ = false;
+                        if (device_state_ == kDeviceStateSpeaking) {
+                            SetDeviceState(kDeviceStateIdle);
+                        }
+                        return;
+                    }
                     if (device_state_ == kDeviceStateSpeaking) {
                         if (listening_mode_ == kListeningModeManualStop) {
-                            // Text turn (media disabled): tell the server the turn
-                            // is over instead of leaving the session hanging.
-                            if (!media_enabled_ && protocol_ && protocol_->IsAudioChannelOpened()) {
+                            if (protocol_ && protocol_->IsAudioChannelOpened()) {
                                 protocol_->SendStopListening();
                             }
                             SetDeviceState(kDeviceStateIdle);
@@ -695,10 +648,8 @@ void Application::StartAiServer() {
                     ESP_LOGI(TAG, "<< %s", text->valuestring);
                     Schedule([this, display, message = std::string(text->valuestring)]() {
                         display->SetChatMessage("assistant", message.c_str());
-                        if (!media_enabled_) {
-                            // No speaker: show the answer as text on the UART.
-                            UartConsole::PrintAiReply(message);
-                        }
+                        // Keep AI captions visible in the web chat as well.
+                        web_console::AiReply(message);
                     });
                 }
             }
@@ -708,6 +659,7 @@ void Application::StartAiServer() {
                 ESP_LOGI(TAG, ">> %s", text->valuestring);
                 Schedule([this, display, message = std::string(text->valuestring)]() {
                     display->SetChatMessage("user", message.c_str());
+                    web_console::UserText(message);
                 });
             }
         } else if (strcmp(type->valuestring, "llm") == 0) {
@@ -740,7 +692,20 @@ void Application::StartAiServer() {
             auto message = cJSON_GetObjectItem(root, "message");
             auto emotion = cJSON_GetObjectItem(root, "emotion");
             if (cJSON_IsString(status) && cJSON_IsString(message) && cJSON_IsString(emotion)) {
-                Alert(status->valuestring, message->valuestring, emotion->valuestring, Lang::Sounds::OGG_VIBRATION);
+                const std::string status_text(status->valuestring);
+                const std::string message_text(message->valuestring);
+                const std::string emotion_text(emotion->valuestring);
+                Schedule([this, status_text, message_text, emotion_text]() {
+                    if (text_query_pending_) {
+                        text_query_pending_ = false;
+                        text_query_active_ = false;
+                        if (device_state_ != kDeviceStateIdle) {
+                            SetDeviceState(kDeviceStateIdle);
+                        }
+                    }
+                    Alert(status_text.c_str(), message_text.c_str(),
+                          emotion_text.c_str(), Lang::Sounds::OGG_VIBRATION);
+                });
             } else {
                 ESP_LOGW(TAG, "Alert command requires status, message and emotion");
             }
@@ -847,7 +812,7 @@ void Application::MainEventLoop() {
 }
 
 void Application::OnWakeWordDetected() {
-    if (!protocol_) {
+    if (!mic_enabled_ || mic_test_enabled_ || !protocol_) {
         return;
     }
 
@@ -857,7 +822,7 @@ void Application::OnWakeWordDetected() {
         if (!protocol_->IsAudioChannelOpened()) {
             SetDeviceState(kDeviceStateConnecting);
             if (!protocol_->OpenAudioChannel()) {
-                audio_service_.EnableWakeWordDetection(media_enabled_);
+                audio_service_.EnableWakeWordDetection(mic_enabled_ && !mic_test_enabled_);
                 return;
             }
         }
@@ -898,53 +863,122 @@ void Application::SetListeningMode(ListeningMode mode) {
 }
 
 ListeningMode Application::SelectListeningMode() const {
-    if (!media_enabled_) {
-        // Text-only turn (media disabled): the microphone is never opened, so
-        // ask the server for a manual turn and close it right after "tts stop".
+    if (!mic_enabled_) {
         return kListeningModeManualStop;
     }
     return aec_mode_ == kAecOff ? kListeningModeAutoStop : kListeningModeRealtime;
 }
 
-void Application::SetMediaEnabled(bool enable) {
-    if (media_enabled_ == enable) {
-        ESP_LOGI(TAG, "Media already %s", enable ? "enabled" : "disabled");
+void Application::SetMicEnabled(bool enable) {
+    if (enable && mic_test_enabled_) {
+        mic_test_enabled_ = false;
+        Schedule([this]() { StopMicTest(); });
+    }
+    if (mic_enabled_ == enable) {
+        ESP_LOGI(TAG, "Microphone already %s", enable ? "enabled" : "disabled");
         return;
     }
-    media_enabled_ = enable;
+    mic_enabled_ = enable;
 
     {
-        Settings media_settings("media", true);
-        media_settings.SetBool("enabled", enable);
+        Settings mic_settings("mic", true);
+        mic_settings.SetBool("enabled", enable);
     }
 
-    // Tear down / restore the audio hardware on the main loop so we never touch
-    // the audio tasks or the display from the UART task.
     Schedule([this, enable]() {
-        audio_service_.SetMediaEnabled(enable);
+        audio_service_.SetMicEnabled(enable);
 
         auto display = Board::GetInstance().GetDisplay();
         if (!enable) {
-            ESP_LOGW(TAG, "Media DISABLED - chatting over UART text only");
-            display->ShowNotification("MEDIA OFF: chat qua UART", 3000);
-
-            // Stop a voice turn that may be running right now.
-            if (device_state_ == kDeviceStateSpeaking) {
-                AbortSpeaking(kAbortReasonNone);
+            if (mic_test_enabled_) {
+                mic_test_enabled_ = false;
+                StopMicTest();
             }
-            if (protocol_ && protocol_->IsAudioChannelOpened()) {
-                protocol_->SendStopListening();
-                protocol_->CloseAudioChannel();
+            if ((device_state_ == kDeviceStateListening ||
+                 device_state_ == kDeviceStateConnecting) &&
+                listening_mode_ != kListeningModeManualStop) {
+                if (protocol_ && protocol_->IsAudioChannelOpened()) {
+                    protocol_->SendStopListening();
+                    protocol_->CloseAudioChannel();
+                }
+                SetDeviceState(kDeviceStateIdle);
             }
-            SetDeviceState(kDeviceStateIdle);
+            display->ShowNotification("Mic OFF - text va AI audio van hoat dong", 3000);
         } else {
-            ESP_LOGW(TAG, "Media ENABLED - wake word / voice chat is back");
-            display->ShowNotification("MEDIA ON", 3000);
-            if (device_state_ == kDeviceStateIdle) {
+            display->ShowNotification("Mic ON", 3000);
+            if (device_state_ == kDeviceStateIdle && !mic_test_enabled_) {
                 audio_service_.EnableWakeWordDetection(true);
             }
         }
     });
+}
+
+bool Application::SetMicTestEnabled(bool enable) {
+    if (enable && device_state_ != kDeviceStateIdle) {
+        return false;
+    }
+    if (!enable) {
+        mic_enabled_ = false;
+        {
+            Settings mic_settings("mic", true);
+            mic_settings.SetBool("enabled", false);
+        }
+        Schedule([this]() {
+            StopMicTest();
+            mic_test_enabled_ = false;
+            audio_service_.SetMicEnabled(false);
+            audio_service_.EnableWakeWordDetection(false);
+        });
+    }
+    if (mic_test_enabled_ == enable) {
+        return true;
+    }
+    if (enable && !mic_enabled_) {
+        mic_enabled_ = true;
+        Settings mic_settings("mic", true);
+        mic_settings.SetBool("enabled", true);
+        Schedule([this]() { audio_service_.SetMicEnabled(true); });
+    }
+    mic_test_enabled_ = enable;
+    Schedule([this, enable]() {
+        if (enable) {
+            if (device_state_ != kDeviceStateIdle) {
+                mic_test_enabled_ = false;
+                web_console::Notify("Mic test not started: AI conversation is active.");
+                return;
+            }
+            PauseMusicForVoice();
+            StopOtherMedia(MediaComponent::kMusic);
+            AudioCodec* codec = Board::GetInstance().GetAudioCodec();
+            if (codec != nullptr &&
+                codec->GetAudioOutputType() == AudioOutputType::kWroom) {
+                S3PcmStreamer::FlushPcm();
+            }
+            audio_service_.EnableWakeWordDetection(false);
+            audio_service_.EnableVoiceProcessing(false);
+            audio_service_.EnableMicTest(true);
+        } else {
+            mic_enabled_ = false;
+            {
+                Settings mic_settings("mic", true);
+                mic_settings.SetBool("enabled", false);
+            }
+            StopMicTest();
+            audio_service_.SetMicEnabled(false);
+            audio_service_.EnableWakeWordDetection(false);
+        }
+    });
+    return true;
+}
+
+void Application::StopMicTest() {
+    audio_service_.EnableMicTest(false);
+    AudioCodec* codec = Board::GetInstance().GetAudioCodec();
+    if (codec != nullptr &&
+        codec->GetAudioOutputType() == AudioOutputType::kWroom) {
+        S3PcmStreamer::FlushPcm();
+    }
+    ResumeMusicAfterVoice();
 }
 
 void Application::SetDeviceState(DeviceState state) {
@@ -964,24 +998,17 @@ void Application::SetDeviceState(DeviceState state) {
     auto& board = Board::GetInstance();
     auto display = board.GetDisplay();
 
-#ifdef CONFIG_WEATHER_IDLE_DISPLAY_ENABLE
-    // --- [ADD HIDDEN/SHOWABLE LOGIC FOR IDLE SCREEN] ---
-    if (state != kDeviceStateIdle) {
-        // If not Idle, hide the idle screen
-        ESP_LOGI(TAG, "Hiding idle screen due to state change: %s -> %s", 
-                STATE_STRINGS[previous_state], STATE_STRINGS[state]);
-        display->HideIdleCard();
-    }
-    // -----------------------------
-#endif
-
     auto led = board.GetLed();
     led->OnStateChanged();
-    // Stop all active media and clear display overlays when leaving idle state
+    // Stop all active media when leaving idle state
     if (previous_state == kDeviceStateIdle && state != kDeviceStateIdle) {
-        StopOtherMedia();
-        qrcode::QRCodeDisplay::GetInstance().Clear();
-    }																	   
+        /* Nhac: pause de nghe tiep sau khi tra loi xong. Radio truc tiep:
+         * stop (resume sau hang chuc giay se phat lai audio cu). */
+        PauseMusicForVoice();
+        StopOtherMedia(MediaComponent::kMusic);
+    } else if (state == kDeviceStateIdle && previous_state != kDeviceStateIdle) {
+        ResumeMusicAfterVoice();
+    }
     switch (state) {
         case kDeviceStateUnknown:
         case kDeviceStateIdle:
@@ -989,7 +1016,7 @@ void Application::SetDeviceState(DeviceState state) {
             display->SetEmotion("neutral");
             audio_service_.EnableVoiceProcessing(false);
             // Media disabled -> do not listen for a wake word at all.
-            audio_service_.EnableWakeWordDetection(media_enabled_);
+            audio_service_.EnableWakeWordDetection(mic_enabled_ && !mic_test_enabled_);
             break;
         case kDeviceStateConnecting:
             display->SetStatus(Lang::Strings::CONNECTING);
@@ -1004,10 +1031,10 @@ void Application::SetDeviceState(DeviceState state) {
             if (!audio_service_.IsAudioProcessorRunning()) {
                 // Send the start listening command
                 protocol_->SendStartListening(listening_mode_);
-                // Media disabled -> never open the microphone; the text that was
-                // sent in "listen/detect" already carries the user's utterance.
-                audio_service_.EnableVoiceProcessing(media_enabled_);
+                const bool capture_mic = mic_enabled_ && !mic_test_enabled_ &&
+                                          listening_mode_ != kListeningModeManualStop;
                 audio_service_.EnableWakeWordDetection(false);
+                audio_service_.EnableVoiceProcessing(capture_mic);
             }
             break;
         case kDeviceStateSpeaking:
@@ -1016,7 +1043,8 @@ void Application::SetDeviceState(DeviceState state) {
             if (listening_mode_ != kListeningModeRealtime) {
                 audio_service_.EnableVoiceProcessing(false);
                 // Only AFE wake word can be detected in speaking mode
-                audio_service_.EnableWakeWordDetection(media_enabled_ && audio_service_.IsAfeWakeWord());
+                audio_service_.EnableWakeWordDetection(
+                    mic_enabled_ && !mic_test_enabled_ && audio_service_.IsAfeWakeWord());
             }
             audio_service_.ResetDecoder();
             break;
@@ -1024,6 +1052,14 @@ void Application::SetDeviceState(DeviceState state) {
             // Do nothing
             break;
     }
+}
+
+const char* Application::GetDeviceStateString() const {
+    const int idx = static_cast<int>(device_state_);
+    if (idx < 0 || idx >= static_cast<int>(sizeof(STATE_STRINGS) / sizeof(STATE_STRINGS[0]))) {
+        return "unknown";
+    }
+    return STATE_STRINGS[idx];
 }
 
 void Application::Reboot() {
@@ -1098,27 +1134,26 @@ void Application::WakeWordInvoke(const std::string& wake_word) {
     }
 
     if (device_state_ == kDeviceStateIdle) {
-        // Only the voice path has wake-word audio to encode.
-        if (media_enabled_) {
+        if (mic_enabled_ && !mic_test_enabled_) {
             audio_service_.EncodeWakeWord();
         }
 
         if (!protocol_->IsAudioChannelOpened()) {
             SetDeviceState(kDeviceStateConnecting);
             if (!protocol_->OpenAudioChannel()) {
-                audio_service_.EnableWakeWordDetection(media_enabled_);
+                audio_service_.EnableWakeWordDetection(mic_enabled_ && !mic_test_enabled_);
                 return;
             }
         }
 
-        if (media_enabled_) {
+        if (mic_enabled_ && !mic_test_enabled_) {
             ESP_LOGI(TAG, "Wake word detected: %s", wake_word.c_str());
         } else {
             ESP_LOGI(TAG, "Text query: %s", wake_word.c_str());
         }
 #if CONFIG_USE_AFE_WAKE_WORD || CONFIG_USE_CUSTOM_WAKE_WORD
         // Encode and send the wake word data to the server (voice mode only)
-        if (media_enabled_) {
+        if (mic_enabled_ && !mic_test_enabled_) {
             while (auto packet = audio_service_.PopWakeWordPacket()) {
                 protocol_->SendAudio(std::move(packet));
             }
@@ -1144,45 +1179,22 @@ void Application::WakeWordInvoke(const std::string& wake_word) {
     }
 }
 
-void Application::SendTextQuery(const std::string& text) {
-    if (!protocol_) {
-        // protocol_ is created only after the network is up (see Start()),
-        // so a missing protocol almost always means WiFi is not connected yet.
-        auto& wifi_station = WifiStation::GetInstance();
-        if (!wifi_station.IsConnected()) {
-            ESP_LOGW(TAG, "Text query ignored: WiFi not connected (state=%s)",
-                     STATE_STRINGS[device_state_]);
-            UartConsole::Notify("Chua vao duoc WiFi -> go: wifi <ssid> <password>   (hoac 'wifi' de xem trang thai)");
-        } else {
-            ESP_LOGW(TAG, "Text query ignored: protocol not ready yet (state=%s)",
-                     STATE_STRINGS[device_state_]);
-            if (device_state_ == kDeviceStateActivating && !activation_code_.empty()) {
-                UartConsole::Notify("Dang kich hoat: nhap ma " + activation_code_ +
-                                    " tren xiaozhi.me roi doi thiet bi idle");
-            } else {
-                UartConsole::Notify("WiFi da ket noi, dang cho server... doi vai giay roi go lai");
-            }
-        }
-        return;
+bool Application::SendTextQuery(const std::string& text) {
+    if (!protocol_ || !ai_server_ready_ || !WifiStation::GetInstance().IsConnected()) {
+        return false;
     }
-
-    if (media_enabled_) {
-        // Media enabled -> the user should talk; text chat is the fallback mode.
-        ESP_LOGW(TAG, "Text query ignored: media is ON (send 'media off' to chat by text)");
-        UartConsole::Notify("media dang ON: go 'media off' de chat bang text");
-        return;
+    if (device_state_ != kDeviceStateIdle) {
+        return false;
     }
 
     Schedule([this, text]() {
-        if (device_state_ != kDeviceStateIdle) {
-            ESP_LOGW(TAG, "Text query ignored: device is %s, wait until idle",
-                     STATE_STRINGS[device_state_]);
-            char message[96];
-            snprintf(message, sizeof(message),
-                     "Text query ignored: device is %s, doi xong roi go lai",
-                     STATE_STRINGS[device_state_]);
-            UartConsole::Notify(message);
+        if (!protocol_ || !ai_server_ready_ || device_state_ != kDeviceStateIdle) {
+            web_console::Notify("AI dang ban hoac chua san sang; vui long thu lai.");
             return;
+        }
+        if (mic_test_enabled_) {
+            mic_test_enabled_ = false;
+            StopMicTest();
         }
 
         ESP_LOGI(TAG, "Text query: %s", text.c_str());
@@ -1190,12 +1202,30 @@ void Application::SendTextQuery(const std::string& text) {
         if (display != nullptr) {
             display->SetChatMessage("user", text.c_str());
         }
+        web_console::UserText(text);
 
-        // Reuse the wake word path: it opens the audio channel and sends
-        // {"type":"listen","state":"detect","text":"<text>"}, which the server
-        // treats as the user's utterance (text -> LLM -> TTS).
-        WakeWordInvoke(text);
+        listening_mode_ = kListeningModeManualStop;
+        if (!protocol_->IsAudioChannelOpened()) {
+            SetDeviceState(kDeviceStateConnecting);
+            if (!protocol_->OpenAudioChannel()) {
+                SetDeviceState(kDeviceStateIdle);
+                web_console::Notify("Khong mo duoc ket noi AI; vui long thu lai.");
+                return;
+            }
+        }
+        listening_mode_ = kListeningModeManualStop;
+        text_query_pending_ = true;
+        text_query_active_ = true;
+        SetDeviceState(kDeviceStateSpeaking);
+        if (!protocol_->SendTextQuery(text)) {
+            text_query_pending_ = false;
+            text_query_active_ = false;
+            SetDeviceState(kDeviceStateIdle);
+            web_console::Notify("Khong gui duoc tin nhan len AI; vui long thu lai.");
+            return;
+        }
     });
+    return true;
 }
 
 bool Application::CanEnterSleepMode() {
@@ -1403,80 +1433,6 @@ bool Application::PlayRadioUrl(const std::string& url, const std::string& statio
     return radio_->PlayUrl(url, station_name);
 }
 
-bool Application::PlaySdMedia(const std::string& keyword, bool is_video) {
-#ifdef CONFIG_SD_CARD_ENABLE
-    if (is_video) {
-        if (!sd_video_) {
-            ESP_LOGW(TAG, "PlaySdMedia: video player not initialized");
-            return false;
-        }
-        auto state = sd_video_->GetState();
-        if (state == VideoPlayerState::Idle || state == VideoPlayerState::Stopping) {
-            size_t found = sd_video_->ScanDirectory();
-            if (found == 0) {
-                ESP_LOGW(TAG, "PlaySdMedia: no AVI files found");
-                return false;
-            }
-            for (const auto& entry : sd_video_->GetPlaylist()) {
-                if (entry.path.find(keyword) != std::string::npos) {
-                    return PlayVideo(entry.path);
-                }
-            }
-            ESP_LOGW(TAG, "PlaySdMedia: no AVI matching '%s'", keyword.c_str());
-            return false;
-        }
-        return false;
-    }
-
-    // Audio from SD card
-    if (!sd_music_) {
-        ESP_LOGW(TAG, "SD music module not available");
-        return false;
-    }
-
-    // Stop other media before playing SD music
-    StopOtherMedia(MediaComponent::kSdMusic);
-
-    // Ensure device is idle before starting playback
-    EnsureIdleForMedia();
-
-    ESP_LOGI(TAG, "PlaySdMedia: keyword='%s'", keyword.c_str());
-    if (sd_music_->GetTotalTracks() == 0) {
-        sd_music_->LoadPlaylist();
-    }
-    return sd_music_->PlayByName(keyword);
-#else
-    ESP_LOGW(TAG, "SD card support not enabled");
-    return false;
-#endif
-}
-
-bool Application::PlayVideo(const std::string& file_path) {
-#ifdef CONFIG_SD_CARD_ENABLE
-    if (!sd_video_) {
-        ESP_LOGE(TAG, "PlayVideo: video player not initialized");
-        return false;
-    }
-    if (sd_video_->GetState() == VideoPlayerState::Error) {
-        ESP_LOGE(TAG, "PlayVideo: VideoPlayer in error state");
-        return false;
-    }
-
-    // Stop other media before playing video
-    StopOtherMedia(MediaComponent::kVideo);
-
-    // Ensure device is idle before starting playback
-    EnsureIdleForMedia();
-
-    ESP_LOGI(TAG, "PlayVideo: path='%s'", file_path.c_str());
-    sd_video_->Play(file_path);
-    return true;
-#else
-    ESP_LOGW(TAG, "SD card support not enabled");
-    return false;
-#endif
-}
-
 void Application::StopAllMedia() {
     ESP_LOGI(TAG, "StopAllMedia");
     StopOtherMedia();
@@ -1485,11 +1441,6 @@ void Application::StopAllMedia() {
 bool Application::IsMediaPlaying() const {
     if (music_ && music_->IsPlaying()) return true;
     if (radio_ && radio_->IsPlaying()) return true;
-    if (sd_music_ && sd_music_->GetState() == Esp32SdMusic::PlayerState::Playing) return true;
-#ifdef CONFIG_SD_CARD_ENABLE
-    if (sd_video_ && sd_video_->GetState() == VideoPlayerState::Playing) return true;
-    if (mp4_video_ && mp4_video_->GetState() == Mp4PlayerState::Playing) return true;
-#endif
     return false;
 }
 
@@ -1547,241 +1498,48 @@ void Application::StopOtherMedia(MediaComponent except) {
         ESP_LOGI(TAG, "StopOtherMedia: stopping radio");
         radio_->Stop();
     }
-#ifdef CONFIG_SD_CARD_ENABLE
-    if (except != MediaComponent::kSdMusic && sd_music_ &&
-        sd_music_->GetState() == Esp32SdMusic::PlayerState::Playing) {
-        ESP_LOGI(TAG, "StopOtherMedia: stopping SD music");
-        sd_music_->Stop();
+}
+
+/* Nhac PAUSE (khong stop) suot luot tro chuyen: AudioStreamPlayer::PauseStream
+ * chan PlayLoop -> PCM ngung day vao codec -> stream Opus toi WROOM tam dung
+ * theo idle-timeout, resume lai dung cho cu. Radio khong pause: stream live
+ * resume sau hang chuc giay se phat audio cu -> van StopOtherMedia(). */
+void Application::PauseMusicForVoice() {
+    if (music_paused_for_voice_ || music_ == nullptr) {
+        return;
     }
-    if (except != MediaComponent::kVideo && sd_video_) {
-        auto state = sd_video_->GetState();
-        if (state == VideoPlayerState::Playing || state == VideoPlayerState::Paused) {
-            ESP_LOGI(TAG, "StopOtherMedia: stopping video");
-            sd_video_->Stop();
-        }
+    if (music_->IsPlaying() && !music_->IsPaused()) {
+        music_->PauseStream();
+        music_paused_for_voice_ = true;
+        ESP_LOGI(TAG, "Music paused for voice (resume when back to idle)");
     }
-    if (except != MediaComponent::kMp4Video && mp4_video_) {
-        auto state = mp4_video_->GetState();
-        if (state == Mp4PlayerState::Playing || state == Mp4PlayerState::Paused) {
-            ESP_LOGI(TAG, "StopOtherMedia: stopping MP4 video");
-            mp4_video_->Stop();
-        }
+}
+
+void Application::ResumeMusicAfterVoice() {
+    if (!music_paused_for_voice_) {
+        return;
     }
-#endif
+    music_paused_for_voice_ = false;
+    /* ResumeStream tu kiem tra is_playing_: neu user da stop/het bai trong
+     * luc tro chuyen thi khong bat lai nham. */
+    if (music_ != nullptr) {
+        music_->ResumeStream();
+        ESP_LOGI(TAG, "Music resumed after voice");
+    }
 }
 
 void Application::SetupAudioPlayerCallback(AudioStreamPlayer* player) {
     if (!player) return;
 
-    // Forward FFT PCM data to the MusicVisualizer or OLED SpectrumManager
-    player->SetFftCallback([this](int16_t* pcm_data, size_t pcm_bytes) {
-        if (music_visualizer_ && music_visualizer_->IsRunning()) {
-            music_visualizer_->FeedAudioData(pcm_data, pcm_bytes);
-        }
-        if (oled_spectrum_mgr_ && oled_spectrum_mgr_->IsRunning()) {
-            oled_spectrum_mgr_->FeedAudioData(pcm_data, pcm_bytes);
-        }
-    });
-
     player->SetPcmCallback([this](int16_t* pcm_data, int total_samples, int channels, int sample_rate) {
         audio_service_.UpdateOutputTimestamp();
     });
 
-    // Manage MusicVisualizer / OLED spectrum lifecycle via player state transitions
-    player->SetStateCallback([this](AudioPlayerState old_state, AudioPlayerState new_state) {
-        auto display = Board::GetInstance().GetDisplay();
-        auto* disp = lv_display_get_default();
-        if (disp == nullptr) {
-            return;  // Khong co LCD/LVGL (NoDisplay) -> khong khoi dong visualizer
-        }
-        auto cf = lv_display_get_color_format(disp);
-
+    player->SetStateCallback([this](AudioPlayerState /*old_state*/, AudioPlayerState new_state) {
         if (new_state == AudioPlayerState::Playing) {
             EnsureIdleForMedia();
-
-            if (cf != LV_COLOR_FORMAT_I1) {
-                Display* lcd  = display;
-                // ── LCD path: full MusicVisualizer (spectrum + music UI overlay) ──
-                if (!music_visualizer_) {
-                    music_visualizer_ = std::make_unique<music::MusicVisualizer>();
-                }
-                auto* viz = music_visualizer_.get();
-
-                // Wire callbacks (safe to call multiple times)
-                viz->SetOverlayCallback([lcd](bool active) {
-                    lcd->SetMediaOverlayActive(active);
-                });
-                viz->SetInfoProvider([this]() -> music::MusicInfo {
-                    return BuildMusicInfo();
-                });
-                viz->SetFontProvider([lcd](const lv_font_t** text_font, const lv_font_t** icon_font) {
-                    auto* theme = static_cast<LvglTheme*>(lcd->GetTheme());
-                    if (theme) {
-                        *text_font = theme->text_font()->font();
-                        *icon_font = theme->large_icon_font()->font();
-                    }
-                });
-
-                // Compute status bar height for canvas positioning
-                int status_h = 0;
-                if (lvgl_port_lock(1000)) {
-                    lv_obj_t* container = lv_obj_get_child(lv_screen_active(), 0);
-                    lv_obj_t* sb = container ? lv_obj_get_child(container, 0) : nullptr;
-                    if (sb) status_h = lv_obj_get_height(sb);
-                    lvgl_port_unlock();
-                }
-
-                music::VisualizerConfig cfg;
-                cfg.canvas_x      = 0;
-                cfg.canvas_y      = status_h;
-                cfg.canvas_width  = lcd->width();
-                cfg.canvas_height = lcd->height() - status_h;
-                cfg.lcd_height = lcd->height();
-                cfg.lcd_width = lcd->width();
-                cfg.status_bar_h = status_h;
-                cfg.audio_buf_size = AUDIO_PCM_OUT_BUF_SIZE;
-
-                // Provide initial info snapshot so first UI frame is populated
-                viz->Start(cfg, BuildMusicInfo());
-                ESP_LOGI(TAG, "MusicVisualizer started for LCD display with status bar height %d", status_h);
-            } else {
-                Display* oled  = display;
-                // ── OLED path: lightweight monochrome spectrum (no music UI) ──
-                if (oled_spectrum_mgr_ && oled_spectrum_mgr_->IsRunning()) {
-                    return;  // already running
-                }
-
-                // Compute status bar height
-                int status_h = 16;  // OLED default
-                if (lvgl_port_lock(1000)) {
-                    lv_obj_t* container = lv_obj_get_child(lv_screen_active(), 0);
-                    lv_obj_t* sb = container ? lv_obj_get_child(container, 0) : nullptr;
-                    if (sb) status_h = lv_obj_get_height(sb);
-                    lvgl_port_unlock();
-                }
-
-                spectrum::SpectrumConfig scfg;
-                scfg.monochrome     = true;
-                scfg.fft_size       = 256;
-                scfg.bar_count      = 16;
-                scfg.canvas_x       = 0;
-                scfg.canvas_y       = status_h;
-                scfg.canvas_width   = oled->width();                  // 128
-                scfg.canvas_height  = oled->height() - status_h;     // 48 or 16
-                scfg.lcd_width      = oled->width();
-                scfg.lcd_height     = oled->height();
-                scfg.status_bar_h   = status_h;
-                scfg.bar_max_height = scfg.canvas_height;
-                scfg.task_stack_size = 3 * 1024;
-                scfg.task_priority   = 1;
-                scfg.task_core       = 0;
-
-                oled_spectrum_mgr_ = std::make_unique<spectrum::SpectrumManager>(scfg);
-                oled_spectrum_mgr_->AllocateAudioBuffer(AUDIO_PCM_OUT_BUF_SIZE);
-                oled_spectrum_mgr_->Start();
-                oled->SetMediaOverlayActive(true);
-                ESP_LOGI(TAG, "OLED SpectrumManager started with status bar height %d", status_h);
-            }
-        } else if (old_state == AudioPlayerState::Playing &&
-                   (new_state == AudioPlayerState::Idle ||
-                    new_state == AudioPlayerState::Stopping)) {
-            if (music_visualizer_) {
-                music_visualizer_->Stop();
-            }
-            if (oled_spectrum_mgr_) {
-                oled_spectrum_mgr_->Stop();
-                display->SetMediaOverlayActive(false);
-            }
         }
     });
-
-    ESP_LOGI(TAG, "SetupAudioPlayerCallback: MusicVisualizer callbacks installed");
-}
-
-/**
- * @brief Build a MusicInfo snapshot by auto-detecting the active player.
- *
- * Checks sd_music_, music_, and radio_ in priority order.
- * Returns a data-only struct — the MusicVisualizer never touches
- * any concrete player object.
- */
-music::MusicInfo Application::BuildMusicInfo() {
-    music::MusicInfo info;
-
-    // 1. SD Card player (highest priority — has richest metadata)
-    if (sd_music_ && sd_music_->IsPlaying()) {
-        info.source       = music::SourceType::SD_CARD;
-        info.is_playing   = true;
-        info.title        = sd_music_->GetCurrentTrack();
-        info.position_ms  = sd_music_->GetCurrentPositionMs();
-        info.duration_ms  = sd_music_->GetDurationMs();
-        info.bitrate_kbps = sd_music_->GetBitrate();
-        if (info.bitrate_kbps > 1000) info.bitrate_kbps /= 1000;
-
-        char sub[64];
-        snprintf(sub, sizeof(sub), "%d kbps  •  %s",
-                 info.bitrate_kbps, sd_music_->GetDurationString().c_str());
-        info.sub_info = sub;
-
-        // Find next track
-        auto tracks = sd_music_->GetPlaylist();
-        std::string cur_path = sd_music_->GetCurrentTrackPath();
-        int idx = -1;
-        for (size_t i = 0; i < tracks.size(); ++i) {
-            if (tracks[i].path == cur_path) { idx = static_cast<int>(i); break; }
-        }
-        if (idx >= 0 && idx < static_cast<int>(tracks.size()) - 1) {
-            info.next_track = tracks[idx + 1].name;
-        } else if (!tracks.empty()) {
-            info.next_track = tracks[0].name;
-        }
-
-        // ESP_LOGI(TAG, "BuildMusicInfo: SD card track='%s' pos=%lldms dur=%lldms bitrate=%dkbps next='%s'",
-        //          info.title.c_str(), info.position_ms, info.duration_ms, info.bitrate_kbps, info.next_track.c_str());
-
-        return info;
-    }
-
-    // 2. Online music player
-    if (music_ && music_->IsPlaying()) {
-        info.source       = music::SourceType::ONLINE;
-        info.is_playing   = true;
-        info.title        = music_->GetTitle();
-        info.position_ms  = music_->GetPositionMs();
-        info.duration_ms  = music_->GetDurationMs();
-        info.bitrate_kbps = music_->GetBitrateKbps();
-
-        std::string artist = music_->GetArtist();
-        if (!artist.empty()) {
-            if (info.bitrate_kbps > 0) {
-                char sub[96];
-                snprintf(sub, sizeof(sub), "%s  •  %d kbps", artist.c_str(), info.bitrate_kbps);
-                info.sub_info = sub;
-            } else {
-                info.sub_info = artist;
-            }
-        } else if (info.bitrate_kbps > 0) {
-            info.sub_info = std::to_string(info.bitrate_kbps) + " kbps";
-        } else {
-            info.sub_info = "Streaming...";
-        }
-
-        // ESP_LOGI(TAG, "BuildMusicInfo: Online track='%s' artist='%s' pos=%lldms dur=%lldms bitrate=%dkbps",
-        //          info.title.c_str(), artist.c_str(), info.position_ms, info.duration_ms, info.bitrate_kbps);
-        return info;
-    }
-
-    // 3. Internet radio
-    if (radio_ && radio_->IsPlaying()) {
-        info.source     = music::SourceType::RADIO;
-        info.is_playing = true;
-        info.title      = radio_->GetCurrentStation();
-        info.sub_info   = "Live Broadcast";
-        if (info.title.empty()) info.title = "FM Radio";
-        return info;
-    }
-
-    return info;  // SourceType::NONE
 }
 
 /* ==================================================================
@@ -1819,295 +1577,3 @@ bool Application::InitRadio() {
     ESP_LOGI(TAG, "InitRadio: internet radio player ready");
     return true;
 }
-
-bool Application::InitSdMusic() {
-#ifdef CONFIG_SD_CARD_ENABLE
-    auto sd_card = Board::GetInstance().GetSdCard();
-    if (!sd_card) {
-        ESP_LOGW(TAG, "InitSdMusic: no SD card available");
-        return false;
-    }
-
-    sd_music_ = new Esp32SdMusic();
-    if (!sd_music_) {
-        ESP_LOGE(TAG, "InitSdMusic: allocation failed");
-        return false;
-    }
-
-    auto codec = Board::GetInstance().GetAudioCodec();
-    sd_music_->Initialize(sd_card, codec);
-    sd_music_->LoadPlaylist();
-    SetupAudioPlayerCallback(sd_music_);
-
-    McpFeatureTools::RegisterSdMusicTools(sd_music_);
-    ESP_LOGI(TAG, "InitSdMusic: SD card music player ready");
-    return true;
-#else
-    return false;
-#endif
-}
-
-bool Application::InitVideo() {
-#ifdef CONFIG_SD_CARD_ENABLE
-    auto& board = Board::GetInstance();
-    auto sd_card = board.GetSdCard();
-    if (!sd_card) {
-        ESP_LOGW(TAG, "InitVideo: no SD card available");
-        return false;
-    }
-    auto display = board.GetDisplay();
-    auto codec = board.GetAudioCodec();
-    // --- Get the raw LCD panel handle (bypasses LVGL for max FPS) ---
-    auto* lcd = dynamic_cast<LcdDisplay*>(display);
-    if (lcd != nullptr) {
-        sd_video_ = &VideoPlayer::GetInstance();
-        // Initialize: pass LCD panel handle, resolution, codec, SD card
-        bool ok = sd_video_->Initialize(
-            lcd->GetPanelHandle(),
-            static_cast<uint16_t>(lcd->width()),
-            static_cast<uint16_t>(lcd->height()),
-            codec,
-            sd_card,
-            display,   // Pass Display* for LVGL canvas support
-            // Choose render mode for testing:
-            //   VideoRenderMode::DirectLcd  — bypass LVGL, max FPS (default not stable)
-            //   VideoRenderMode::LvglCanvas — through LVGL canvas pipeline
-            VideoRenderMode::LvglCanvas
-        );
-
-        if (ok) {
-            // Scan /sdcard/videos/ for .avi files and build playlist
-            size_t found = sd_video_->ScanDirectory();
-            ESP_LOGI(TAG, "InitVideo: found %d video files on SD card", found);
-
-            // Manage main application UI lifecycle during video playback.
-            // Hide emoji/chat/idle card when video starts playing, restore
-            // when stopped — mirrors SetupAudioPlayerCallback() pattern for audio.
-            sd_video_->SetStateCallback([](VideoPlayerState old_state,
-                                        VideoPlayerState new_state) {
-                auto display = Board::GetInstance().GetDisplay();
-                if (!display) return;
-
-                if (new_state == VideoPlayerState::Playing) {
-                    // Activate media overlay to hide main UI (emoji/chat/idle card)
-                    display->SetMediaOverlayActive(true);
-                    ESP_LOGI(TAG, "Video playing: main UI hidden via media overlay");
-                } else if (old_state == VideoPlayerState::Playing &&
-                        (new_state == VideoPlayerState::Idle ||
-                            new_state == VideoPlayerState::Stopping)) {
-                    display->SetMediaOverlayActive(false);
-                    ESP_LOGI(TAG, "Video stopped: main UI restored via media overlay");
-                }
-            });
-
-            sd_video_->SetClockSyncCallback([](uint32_t rate, uint8_t bits, uint8_t channels) {
-                // This callback is called in the video decoding thread right before starting playback, so we need to be careful about performance.
-                // so it's a good place to ensure the device is idle and ready for media without blocking the main thread.
-                // When playback starts, ensure device is idle and ready for media
-                ESP_LOGI(TAG, "Video clock sync callback: ensuring idle for media");
-                Application::GetInstance().EnsureIdleForMedia();
-            });
-
-            sd_video_->SetAudioCallback([this](int16_t* pcm, size_t samples, int channels) {
-                // This callback is called in the video decoding thread, so we need to be careful about performance.
-                // We can use this callback to update the output timestamp for synchronization purposes.
-                audio_service_.UpdateOutputTimestamp();
-            });
-        }
-
-        McpFeatureTools::RegisterSdVideoTools(sd_video_);
-        ESP_LOGI(TAG, "InitVideo: video player ready");
-    } else {
-        ESP_LOGW(TAG, "InitVideo: display is not LCD, video player not initialized");
-    }
-    return true;
-#else
-    return false;
-#endif
-}
-
-bool Application::PlayMp4Video(const std::string& file_path) {
-#ifdef CONFIG_SD_CARD_ENABLE
-    if (!mp4_video_) {
-        ESP_LOGE(TAG, "PlayMp4Video: MP4 player not initialized");
-        return false;
-    }
-    if (mp4_video_->GetState() == Mp4PlayerState::Error) {
-        ESP_LOGE(TAG, "PlayMp4Video: MP4 player in error state");
-        return false;
-    }
-
-    StopOtherMedia(MediaComponent::kMp4Video);
-    EnsureIdleForMedia();
-
-    ESP_LOGI(TAG, "PlayMp4Video: path='%s'", file_path.c_str());
-    return mp4_video_->Play(file_path);
-#else
-    ESP_LOGW(TAG, "SD card support not enabled");
-    return false;
-#endif
-}
-
-bool Application::InitMp4Video() {
-#ifdef CONFIG_SD_CARD_ENABLE
-    auto& board = Board::GetInstance();
-    auto sd_card = board.GetSdCard();
-    if (!sd_card) {
-        ESP_LOGW(TAG, "InitMp4Video: no SD card");
-        return false;
-    }
-    auto display = board.GetDisplay();
-    auto codec = board.GetAudioCodec();
-    auto* lcd = dynamic_cast<LcdDisplay*>(display);
-    if (lcd != nullptr) {
-        mp4_video_ = &Mp4Player::GetInstance();
-        bool ok = mp4_video_->Initialize(
-            lcd->GetPanelHandle(),
-            static_cast<uint16_t>(lcd->width()),
-            static_cast<uint16_t>(lcd->height()),
-            codec,
-            sd_card,
-            display,
-            Mp4RenderMode::LvglCanvas);
-        if (ok) {
-            size_t found = mp4_video_->ScanDirectory();
-            ESP_LOGI(TAG, "InitMp4Video: found %zu MP4 files", found);
-
-            mp4_video_->SetStateCallback([](Mp4PlayerState old_state,
-                                            Mp4PlayerState new_state) {
-                auto display = Board::GetInstance().GetDisplay();
-                if (!display) return;
-                if (new_state == Mp4PlayerState::Playing) {
-                    display->SetMediaOverlayActive(true);
-                    ESP_LOGI(TAG, "MP4 playing: UI hidden");
-                } else if (old_state == Mp4PlayerState::Playing &&
-                           (new_state == Mp4PlayerState::Idle ||
-                            new_state == Mp4PlayerState::Stopping)) {
-                    display->SetMediaOverlayActive(false);
-                    ESP_LOGI(TAG, "MP4 stopped: UI restored");
-                }
-            });
-
-            mp4_video_->SetAudioCallback([this](int16_t* pcm, size_t samples, int channels) {
-                audio_service_.UpdateOutputTimestamp();
-            });
-        } else {
-            ESP_LOGW(TAG, "InitMp4Video: Initialize failed");
-            mp4_video_ = nullptr;
-        }
-    } else {
-        ESP_LOGW(TAG, "InitMp4Video: display is not LCD");
-    }
-    return true;
-#else
-    return false;
-#endif
-}
-
-// --- [DienBien Mod]- WEATHER SCREEN UPDATE----
-#ifdef CONFIG_WEATHER_IDLE_DISPLAY_ENABLE
-void Application::StartWeatherIdleTask() {
-    xTaskCreate([](void* arg) {
-        Application* app = static_cast<Application*>(arg);
-        int tick_count = 0;
-        while (true) {
-            vTaskDelay(pdMS_TO_TICKS(1000));
-            tick_count++;
-
-            if (app->GetDeviceState() == kDeviceStateIdle) {
-                if (app->IsMediaPlaying()) {
-                    // When music/radio is playing, hide the idle screen
-                    auto display = Board::GetInstance().GetDisplay();
-                    display->HideIdleCard();
-                } else {
-                    // Update the clock every second
-                    app->UpdateIdleDisplay();
-
-                    // Weather fetch logic: call at the 5th second after boot OR every 30 minutes (1800 seconds)
-                    if (tick_count == 5 || tick_count % 1800 == 0) {
-                        ESP_LOGI(TAG, "Khoi tao Task lay thoi tiet...");
-                        auto& weather_service = WeatherService::GetInstance();
-                        if (weather_service.FetchWeatherData()) {
-                            app->UpdateIdleDisplay();
-                        }
-                    }
-                }
-            }
-        }
-        vTaskDelete(NULL);
-    }, "weather_idle_task", 1024 * 6, this, 2, &weather_idle_task_handle_);
-}
-
-void Application::UpdateIdleDisplay() {
-    auto& weather_service = WeatherService::GetInstance();
-    const WeatherInfo& weather_info = weather_service.GetWeatherInfo();
-    
-    IdleCardInfo card;
-
-    // 2. THÔNG TIN HỆ THỐNG
-    auto& board = Board::GetInstance();
-    card.network_icon = board.GetNetworkStateIcon();
-    if (board.GetBoardType() == "wifi") {
-        wifi_ap_record_t ap_info;
-        card.rssi = WifiStaGetApInfo(&ap_info) ? ap_info.rssi : 0;
-    } else {
-        AtModem* cellular_modem = static_cast<AtModem*>(board.GetNetwork());
-        card.rssi = cellular_modem ? cellular_modem->GetCsq() : 0;
-    }
-
-    int battery_level;
-    bool charging, discharging;
-    const char* icon = nullptr;
-    if (board.GetBatteryLevel(battery_level, charging, discharging)) {
-        if (charging) {
-            icon = FONT_AWESOME_BATTERY_BOLT;
-        } else {
-            const char* const levels[] = {
-                FONT_AWESOME_BATTERY_EMPTY,            // 0-19%
-                FONT_AWESOME_BATTERY_QUARTER,          // 20-39%
-                FONT_AWESOME_BATTERY_HALF,             // 40-59%
-                FONT_AWESOME_BATTERY_THREE_QUARTERS,   // 60-79%
-                FONT_AWESOME_BATTERY_FULL,             // 80-99%
-                FONT_AWESOME_BATTERY_FULL              // 100%
-            };
-            icon = levels[battery_level / 20];
-        }
-        card.battery_level = battery_level;
-        card.battery_icon = icon;
-        card.is_charging = charging;
-    } else {
-        card.battery_icon = FONT_AWESOME_BATTERY_BOLT;
-        card.battery_level = -1; // Không biết mức pin
-        card.is_charging = false;
-    }
-
-    // 3. THÔNG TIN THỜI TIẾT
-    if (weather_info.valid) {
-        card.city = weather_info.city;
-        
-        char temp_buf[16];
-        snprintf(temp_buf, sizeof(temp_buf), "%d°C", (int)round(weather_info.temp));
-        card.temperature_text = temp_buf;
-
-        card.description_text = weather_info.description;
-        card.humidity_text = std::to_string(weather_info.humidity) + "%";
-
-        char extra_buf[32];
-        snprintf(extra_buf, sizeof(extra_buf), "%.1f m/s", weather_info.wind_speed);
-        card.wind_text = extra_buf;
-
-        // Cập nhật Forecast vào Card
-        card.forecast = weather_info.forecast; // COPY DỮ LIỆU DỰ BÁO SANG UI
-
-        card.icon = WeatherUI::GetWeatherIcon(weather_info.icon_code);
-    } else {
-        card.city = "Dang cap nhat...";
-        card.temperature_text = "--";
-        card.icon = "\uf128"; 
-    }
-
-    auto display = Board::GetInstance().GetDisplay();
-    display->ShowIdleCard(card);
-}
-#endif
-// --- [DienBien Mod]- END WEATHER SCREEN UPDATE----

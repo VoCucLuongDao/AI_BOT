@@ -1,6 +1,7 @@
 #include "es8388_audio_codec.h"
 
 #include <esp_log.h>
+#include <driver/gpio.h>
 
 #define TAG "Es8388AudioCodec"
 

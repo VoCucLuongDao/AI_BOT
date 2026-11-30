@@ -1,5 +1,12 @@
 # Sơ đồ hoạt động — xiaozhi-esp32 (ES3N28P, ESP32-S3 N16R8)
 
+> **Cập nhật:** toàn bộ code hiển thị (LVGL, LCD ILI9341, touch, video, QR,
+> weather UI, spectrum) đã bị **xóa** — thiết bị chạy headless. `GetDisplay()`
+> trả về `NoDisplay`, một stub no-op trong `src/display/`; mọi lời gọi
+> `display->...` còn lại trong `application.cc`/feature là no-op. Các sơ đồ và
+> bảng bên dưới nhắc tới "Display/LVGL" mô tả kiến trúc gốc upstream — hãy đọc
+> chúng theo nghĩa "điểm gọi display giờ là no-op".
+
 Tài liệu mô tả luồng hoạt động thực tế của firmware, dựa trên code trong `src/`.
 Dùng để tra cứu khi sửa code hoặc debug trên board thật.
 
@@ -69,7 +76,7 @@ flowchart TD
 | Âm thanh | `src/audio/*` | AFE wake word, VAD, Opus encode/decode, queue, AEC |
 | Hiển thị | `src/display/*` | LVGL, emoji, status bar, QR, spectrum |
 | Công cụ | `src/mcp_server.cc`, `src/features/mcp_server_features.cc` | MCP JSON-RPC (`tools/list`, `tools/call`) |
-| Phần cứng | `src/boards/xiaozhi-ai-iot-vietnam-es3n28p-lcd-2.8/*` | ES8311, ILI9341, touch, LED, pin |
+| Phần cứng | `src/boards/xiaozhi-ai` | ES8311, ILI9341, touch, LED, pin |
 
 ---
 
@@ -91,7 +98,7 @@ flowchart TD
 
     K --> K1{"Có SSID đã lưu?"}
     K1 -- Có --> K3["WifiStation: scan → connect<br/>(notification trên LCD)<br/>timeout 60s → station vẫn scan nền"]
-    K1 -- Không --> K4["Station chạy nền, chờ cấu hình<br/>bằng console 'wifi <ssid> <pw>'"]
+    K1 -- Không --> K4["Station chạy nền, chờ cấu hình<br/>bằng web UI http://192.168.4.1 (AP AI_BOT)"]
 
     K3 --> L
     K4 --> L

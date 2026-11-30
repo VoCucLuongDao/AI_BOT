@@ -37,6 +37,43 @@ OtaServer::~OtaServer() {
   Stop();
 }
 
+esp_err_t OtaServer::Attach(httpd_handle_t server) {
+  if (server == nullptr) {
+    return ESP_ERR_INVALID_ARG;
+  }
+
+  httpd_uri_t ota_get = {
+      .uri = "/ota",
+      .method = HTTP_GET,
+      .handler = HandleOtaGet,
+      .user_ctx = nullptr};
+  httpd_register_uri_handler(server, &ota_get);
+
+  httpd_uri_t ota_upload = {
+      .uri = "/ota_upload",
+      .method = HTTP_POST,
+      .handler = HandleOtaUpload,
+      .user_ctx = nullptr};
+  httpd_register_uri_handler(server, &ota_upload);
+
+  httpd_uri_t assets_get = {
+      .uri = "/assets",
+      .method = HTTP_GET,
+      .handler = HandleAssetsGet,
+      .user_ctx = nullptr};
+  httpd_register_uri_handler(server, &assets_get);
+
+  httpd_uri_t assets_upload = {
+      .uri = "/assets_upload",
+      .method = HTTP_POST,
+      .handler = HandleAssetsUpload,
+      .user_ctx = nullptr};
+  httpd_register_uri_handler(server, &assets_upload);
+
+  ESP_LOGI(kTag, "OTA routes attached");
+  return ESP_OK;
+}
+
 esp_err_t OtaServer::Start(int port) {
   if (server_handle_ != nullptr) {
     ESP_LOGW(kTag, "OTA server already running");
@@ -51,33 +88,12 @@ esp_err_t OtaServer::Start(int port) {
     return ret;
   }
 
-  httpd_uri_t ota_get = {
-      .uri = "/ota",
-      .method = HTTP_GET,
-      .handler = HandleOtaGet,
-      .user_ctx = nullptr};
-  httpd_register_uri_handler(server_handle_, &ota_get);
-
-  httpd_uri_t ota_upload = {
-      .uri = "/ota_upload",
-      .method = HTTP_POST,
-      .handler = HandleOtaUpload,
-      .user_ctx = nullptr};
-  httpd_register_uri_handler(server_handle_, &ota_upload);
-
-  httpd_uri_t assets_get = {
-      .uri = "/assets",
-      .method = HTTP_GET,
-      .handler = HandleAssetsGet,
-      .user_ctx = nullptr};
-  httpd_register_uri_handler(server_handle_, &assets_get);
-
-  httpd_uri_t assets_upload = {
-      .uri = "/assets_upload",
-      .method = HTTP_POST,
-      .handler = HandleAssetsUpload,
-      .user_ctx = nullptr};
-  httpd_register_uri_handler(server_handle_, &assets_upload);
+  ret = Attach(server_handle_);
+  if (ret != ESP_OK) {
+    httpd_stop(server_handle_);
+    server_handle_ = nullptr;
+    return ret;
+  }
 
   ESP_LOGI(kTag, "OTA Webserver started");
   return ESP_OK;

@@ -12,6 +12,7 @@
 #include <freertos/task.h>
 
 #include "settings.h"
+#include "s3_pcm_streamer.h"
 
 #define TAG "SelectableAudioCodec"
 
@@ -30,6 +31,7 @@ const char* OutputTypeName(AudioOutputType type) {
         case AudioOutputType::kUart:     return "uart";
         case AudioOutputType::kWroom:    return "wroom";
         case AudioOutputType::kMax98357: return "spk";
+        case AudioOutputType::kNone:     return "none";
         default:                         return "none";
     }
 }
@@ -42,7 +44,7 @@ bool InputTypeSupported(AudioInputType type) {
 bool OutputTypeSupported(AudioOutputType type) {
     /* Board ES3N28P: UART text, WROOM->Bluetooth, MAX98357 I2S; khong ES8311. */
     return type == AudioOutputType::kUart || type == AudioOutputType::kWroom ||
-           type == AudioOutputType::kMax98357;
+           type == AudioOutputType::kMax98357 || type == AudioOutputType::kNone;
 }
 
 AudioInputType DefaultInputType() {
@@ -72,7 +74,7 @@ SelectableAudioCodec::SelectableAudioCodec(int input_sample_rate,
     input_sample_rate_ = input_sample_rate;
     output_sample_rate_ = output_sample_rate;
     pins_ = pins;
-    input_gain_ = 6.0f;    /* ~2x: 8 dB van con clip 32768 khi noi to */
+    input_gain_ = 6.0f;    /* x2: 6 dB - tang cuong mic INMP441 */
     output_volume_ = 70;
 
     Settings settings("audio", false);
@@ -203,6 +205,12 @@ bool SelectableAudioCodec::SetAudioOutputType(AudioOutputType type) {
                  static_cast<int>(type));
         return false;
     }
+    const bool stop_wroom_stream =
+        GetAudioOutputType() == AudioOutputType::kWroom &&
+        type != AudioOutputType::kWroom;
+    if (stop_wroom_stream) {
+        EndCompressedStream();
+    }
     portENTER_CRITICAL(&mutex_);
     if (output_type_ == type) {
         portEXIT_CRITICAL(&mutex_);
@@ -232,6 +240,52 @@ AudioOutputType SelectableAudioCodec::GetAudioOutputType() const {
     const AudioOutputType t = output_type_;
     portEXIT_CRITICAL(&mutex_);
     return t;
+}
+
+bool SelectableAudioCodec::IsOutputReady() const {
+    const AudioOutputType type = GetAudioOutputType();
+    if (type == AudioOutputType::kWroom) {
+        return BtLink::A2dpConnected() && BtLink::WroomTcpConnected();
+    }
+    if (type == AudioOutputType::kMax98357) {
+        portENTER_CRITICAL(&mutex_);
+        const bool ready = tx_ready_;
+        portEXIT_CRITICAL(&mutex_);
+        return ready;
+    }
+    return false;
+}
+
+size_t SelectableAudioCodec::GetMicWaveform(int16_t* samples,
+                                            size_t capacity) const {
+    if (samples == nullptr || capacity == 0) {
+        return 0;
+    }
+    std::lock_guard<std::mutex> lock(waveform_mutex_);
+    const size_t count = std::min(capacity, mic_waveform_count_);
+    const size_t start =
+        (mic_waveform_head_ + kMicWaveformSize - count) % kMicWaveformSize;
+    for (size_t i = 0; i < count; ++i) {
+        samples[i] = mic_waveform_[(start + i) % kMicWaveformSize];
+    }
+    return count;
+}
+
+void SelectableAudioCodec::StoreMicWaveform(const int16_t* samples,
+                                            size_t count) {
+    if (samples == nullptr) {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(waveform_mutex_);
+    for (size_t i = 0; i < count; ++i) {
+        if ((mic_waveform_decimator_++ & 0x03U) != 0) {
+            continue;
+        }
+        mic_waveform_[mic_waveform_head_] = samples[i];
+        mic_waveform_head_ = (mic_waveform_head_ + 1) % kMicWaveformSize;
+        mic_waveform_count_ =
+            std::min(mic_waveform_count_ + 1, kMicWaveformSize);
+    }
 }
 
 /* --------------------- I2S: mic I2S0 / loa I2S1 --------------------- */
@@ -560,9 +614,9 @@ int SelectableAudioCodec::Read(int16_t* dest, int samples) {
      *  - "kenh nho hon" -> chon nham kenh float treo ~0 (PCM dinh ~14,
      *    im lặng hoan toan - da gap).
      * Cach dung: tin hieu mic that la audio band-limited -> cac sample
-     * lien ke TUONG QUAN DUONG (lag-1 autocorr > 0). Nhieu random co
-     * corr ~ 0, kenh constant corr vo nghia. Score = corr * RMS: kenh
-     * mic luon thang trong moi truong noi. Danh gia LAI moi Read:
+     * lien ke co tuong quan (co the duong hoac am tuy tan so). Nhieu random
+     * co corr ~ 0, kenh constant corr vo nghia. So sanh |score| = |corr| *
+     * RMS de khong loai tin hieu chi vi autocorrelation am. Danh gia LAI moi Read:
      * re-eval moi buffer re hon la khoa vinh vien 1 lan (neu lan dau
      * tien room im tuyet doi thi ca 2 kenh ~0 -> chon bua -> mic chet
      * mai). Chi phi ~4 phep nhan/frame, nho so voi i2s read. */
@@ -602,7 +656,7 @@ int SelectableAudioCodec::Read(int16_t* dest, int samples) {
         };
         const float score_l = ac_score(sx_l, sxx_l, sxy_l);
         const float score_r = ac_score(sx_r, sxx_r, sxy_r);
-        chan = (score_r > score_l) ? 1 : 0;
+        chan = (std::fabs(score_r) > std::fabs(score_l)) ? 1 : 0;
         static int s_sel_log = 0;
         if ((++s_sel_log % 250) == 1) {
             ESP_LOGI(TAG,
@@ -697,6 +751,7 @@ int SelectableAudioCodec::Read(int16_t* dest, int samples) {
         }
         dest[i] = out;
     }
+    StoreMicWaveform(dest, static_cast<size_t>(frames));
     /* Rate-limit ~5 s: bao so sample clip tich luy (0 = khong clip). */
     static int64_t s_clip_log_us = 0;
     const int64_t now = esp_timer_get_time();
@@ -765,9 +820,16 @@ int SelectableAudioCodec::Write(const int16_t* data, int samples) {
 
     switch (type) {
         case AudioOutputType::kWroom:
-            return samples;   /* WROOM chi nhan Opus, khong nhan PCM tho */
+            /* WROOM khong nhan PCM tho: encode Opus 24 kHz mono roi gui
+             * qua cung duong OPUS_START/DATA/END voi voice. PushPcm block
+             * theo nhip encoder khi FIFO day -> audio player (nhac/radio)
+             * duoc pace theo thoi gian thuc thay vi bi drop. */
+            S3PcmStreamer::PushPcm(data, samples, output_sample_rate_);
+            return samples;
         case AudioOutputType::kMax98357:
             return WriteI2sLocked(data, samples);
+        case AudioOutputType::kNone:
+            return samples;
         case AudioOutputType::kUart:
         default:
             return samples;   /* UART text: khong co duong PCM */
@@ -795,6 +857,10 @@ bool SelectableAudioCodec::ForwardCompressedPacket(
     portEXIT_CRITICAL(&mutex_);
 
     if (need_start) {
+        /* Voice AI uu tien stream: xa FIFO nhac dang cho va bao sink PCM
+         * nhuong decoder (sink se gui lai OPUS_START khi TTS ket thuc). */
+        S3PcmStreamer::FlushPcm();
+        S3PcmStreamer::SetVoiceActive(true);
         uint8_t start[3] = {
             1,
             static_cast<uint8_t>(sample_rate & 0xFF),
@@ -812,6 +878,9 @@ bool SelectableAudioCodec::ForwardCompressedPacket(
                                opus_packet.data(), opus_packet.size())) {
         return false;
     }
+    /* Voice dang chiem stream: sink PCM (nhac/radio) phai im cho toi khi
+     * EndCompressedStream() duoc goi. */
+    S3PcmStreamer::SetVoiceActive(true);
     /* Diagnostic: xac nhan voice AI co duoc forward sang WROOM khong. */
     static uint32_t s_fwd_count = 0;
     if ((++s_fwd_count % 100) == 1) {
@@ -834,8 +903,13 @@ void SelectableAudioCodec::EndCompressedStream() {
     const bool is_wroom = (output_type_ == AudioOutputType::kWroom);
     wroom_opus_started_ = false;
     portEXIT_CRITICAL(&mutex_);
-    if (was_started && is_wroom) {
-        BtLink::SendPcmPacket(BT_LINK_MSG_OPUS_END, nullptr, 0);
-        ESP_LOGI(TAG, "Da gui OPUS_END sang WROOM");
+    if (is_wroom) {
+        if (was_started) {
+            BtLink::SendPcmPacket(BT_LINK_MSG_OPUS_END, nullptr, 0);
+            ESP_LOGI(TAG, "Da gui OPUS_END sang WROOM");
+            /* Nhac/radio (neu dang cho) gui lai OPUS_START o frame ke tiep. */
+            S3PcmStreamer::FlushPcm();
+        }
+        S3PcmStreamer::SetVoiceActive(false);
     }
 }

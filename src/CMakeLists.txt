@@ -3,7 +3,6 @@ set(SOURCES "audio/audio_codec.cc"
             "audio/audio_service.cc"
             "audio/codecs/no_audio_codec.cc"
             "audio/codecs/box_audio_codec.cc"
-            "audio/codecs/es8311_audio_codec.cc"
             "audio/codecs/es8374_audio_codec.cc"
             "audio/codecs/es8388_audio_codec.cc"
             "audio/codecs/es8389_audio_codec.cc"
@@ -13,43 +12,20 @@ set(SOURCES "audio/audio_codec.cc"
             "features/music/lyric_manager.cc"
             "features/music/esp32_music.cc"
             "features/music/esp32_radio.cc"
-            "features/music/esp32_sd_music.cc"
-            "features/spectrum/spectrum_analyzer.cc"
-            "features/spectrum/spectrum_renderer.cc"
-            "features/spectrum/spectrum_manager.cc"
-            "features/music/music_visualizer.cc"
-            "features/QRCode/qrcode_display.cc"
-            "features/video/video_player.cc"
-            "features/mp4/mp4_player.cc"
-            "features/mp4/extractor_helper.c"
             "audio/processors/audio_debugger.cc"
             "led/single_led.cc"
             "led/circular_strip.cc"
             "led/gpio_led.cc"
-            "features/weather/weather_service.cc"
-            "features/weather/weather_ui.cc"
             "display/display.cc"
-            "display/lcd_display.cc"
-            "display/oled_display.cc"
-            "display/lvgl_display/lvgl_display.cc"
-            "display/emote_display.cc"
-            "display/lvgl_display/emoji_collection.cc"
-            "display/lvgl_display/lvgl_theme.cc"
-            "display/lvgl_display/lvgl_font.cc"
-            "display/lvgl_display/lvgl_image.cc"
-            "display/lvgl_display/gif/lvgl_gif.cc"
-            "display/lvgl_display/gif/gifdec.c"
-            "display/lvgl_display/jpg/image_to_jpeg.cpp"
-            "display/fonts/lv_font_ds_digitb_48.c"
             "protocols/protocol.cc"
             "protocols/mqtt_protocol.cc"
             "protocols/websocket_protocol.cc"
             "mcp/mcp_server.cc"
             "features/mcp_server_features.cc"
-            "uart_console.cc"
-            "console/console_io.cc"
-            "console/console_commands.cc"
+            "web/web_console.cc"
+            "web/web_server.cc"
             "link/bt_link.cc"
+            "link/ble_store.cc"
             "audio/s3_pcm_streamer.cc"
             "system/system_info.cc"
             "application.cc"
@@ -58,10 +34,11 @@ set(SOURCES "audio/audio_codec.cc"
             "system/settings.cc"
             "system/device_state_event.cc"
             "assets/assets.cc"
+            "mdns/ai_bot_mdns.cc"
             "main.cc"
             )
 
-set(INCLUDE_DIRS "." "console" "link" "ota" "mcp" "system" "assets" "display" "display/lvgl_display" "display/lvgl_display/jpg" "audio" "protocols" "features/music" "features/video" "features/mp4" "features/weather" "features/spectrum" "features/QRCode")
+set(INCLUDE_DIRS "." "web" "link" "ota" "mcp" "system" "assets" "display" "audio" "protocols" "features/music" "mdns")
 
 # Add board common files
 file(GLOB BOARD_COMMON_SOURCES ${CMAKE_CURRENT_SOURCE_DIR}/boards/common/*.cc)
@@ -81,17 +58,7 @@ function(find_component_by_pattern PATTERN COMPONENT_VAR PATH_VAR)
     endforeach()
 endfunction()
 
-# Set default BUILTIN_TEXT_FONT and BUILTIN_ICON_FONT
-set(BUILTIN_TEXT_FONT font_puhui_14_1)
-set(BUILTIN_ICON_FONT font_awesome_14_1)
-
-# Board sources live in boards/common/ (single-board project)
-# Set default assets if the board uses partition table V2
-# Board duy nhat: xiaozhi-ai-iot-vietnam-es3n28p-lcd-2.8
-set(BOARD_TYPE "xiaozhi-ai-iot-vietnam-es3n28p-lcd-2.8")
-set(BUILTIN_TEXT_FONT font_puhui_basic_20_4)
-set(BUILTIN_ICON_FONT font_awesome_20_4)
-set(DEFAULT_EMOJI_COLLECTION twemoji_32)
+set(BOARD_TYPE "xiaozhi-ai")
 
 # Select audio processor according to Kconfig
 if(CONFIG_USE_AUDIO_PROCESSOR)
@@ -214,7 +181,8 @@ if(NOT LANG_DIR STREQUAL "en-US")
 endif()
 
 file(GLOB COMMON_SOUNDS ${CMAKE_CURRENT_SOURCE_DIR}/assets/common/*.ogg)
-file(GLOB WEB_BROWERS ${CMAKE_CURRENT_SOURCE_DIR}/assets/web_browser/*.html)
+file(GLOB WEB_BROWSERS ${CMAKE_CURRENT_SOURCE_DIR}/assets/web_browser/*.html)
+file(GLOB WEB_UI ${CMAKE_CURRENT_SOURCE_DIR}/web/*.html)
 
 # If target chip is ESP32, exclude specific files to avoid build errors
 if(CONFIG_IDF_TARGET_ESP32)
@@ -222,13 +190,11 @@ if(CONFIG_IDF_TARGET_ESP32)
                              "audio/codecs/es8388_audio_codec.cc"
                              "audio/codecs/es8389_audio_codec.cc"
                              "led/gpio_led.cc"
-                             
-                            "display/lvgl_display/jpg/image_to_jpeg.cpp"
                              )
 endif()
 
 idf_component_register(SRCS ${SOURCES}
-                    EMBED_FILES ${LANG_SOUNDS} ${COMMON_SOUNDS} ${WEB_BROWERS}
+                    EMBED_FILES ${LANG_SOUNDS} ${COMMON_SOUNDS} ${WEB_BROWSERS} ${WEB_UI}
                     INCLUDE_DIRS ${INCLUDE_DIRS}
                     REQUIRES spiffs
                     WHOLE_ARCHIVE
@@ -241,7 +207,6 @@ if(NOT BOARD_NAME)
 endif()
 target_compile_definitions(${COMPONENT_LIB}
                     PRIVATE BOARD_TYPE=\"${BOARD_TYPE}\" BOARD_NAME=\"${BOARD_NAME}\"
-                    PRIVATE BUILTIN_TEXT_FONT=${BUILTIN_TEXT_FONT} BUILTIN_ICON_FONT=${BUILTIN_ICON_FONT}
                     )
 
 # Add generation rules
@@ -267,11 +232,7 @@ if(ESP_SR_COMPONENT_PATH)
     set(ESP_SR_MODEL_PATH "${ESP_SR_COMPONENT_PATH}/model")
 endif()
 
-# Find xiaozhi-fonts component dynamically
-find_component_by_pattern("xiaozhi-fonts" XIAOZHI_FONTS_COMPONENT XIAOZHI_FONTS_COMPONENT_PATH)
-if(XIAOZHI_FONTS_COMPONENT_PATH)
-    set(XIAOZHI_FONTS_PATH "${XIAOZHI_FONTS_COMPONENT_PATH}")
-endif()
+# xiaozhi-fonts khong con la dependency (headless build, khong font/emoji).
 
 
 # Function to build default assets based on configuration
@@ -284,26 +245,15 @@ function(build_default_assets_bin)
         "--sdkconfig" "${SDKCONFIG}"
         "--output" "${GENERATED_ASSETS_BIN}"
     )
-    
-    # Add builtin text font if defined
-    if(BUILTIN_TEXT_FONT)
-        list(APPEND BUILD_ARGS "--builtin_text_font" "${BUILTIN_TEXT_FONT}")
-    endif()
-    
-    # Add default emoji collection if defined
-    if(DEFAULT_EMOJI_COLLECTION)
-        list(APPEND BUILD_ARGS "--emoji_collection" "${DEFAULT_EMOJI_COLLECTION}")
-    endif()
-    
-    # Add default assets extra files if defined
+
+    # Default assets extra files if defined
     if(DEFAULT_ASSETS_EXTRA_FILES)
         list(APPEND BUILD_ARGS "--extra_files" "${DEFAULT_ASSETS_EXTRA_FILES}")
         file(GLOB_RECURSE DEFAULT_ASSETS_EXTRA_FILE_INPUTS
              CONFIGURE_DEPENDS "${DEFAULT_ASSETS_EXTRA_FILES}/*")
     endif()
-    
+
     list(APPEND BUILD_ARGS "--esp_sr_model_path" "${ESP_SR_MODEL_PATH}")
-    list(APPEND BUILD_ARGS "--xiaozhi_fonts_path" "${XIAOZHI_FONTS_PATH}")
     
     # Create custom command to build assets
     add_custom_command(

@@ -3,35 +3,10 @@
 
 #include <driver/gpio.h>
 
-#ifdef CONFIG_SD_CARD_MMC_INTERFACE
-// Define to use 4-bit SDMMC bus width; comment out to use 1-bit bus width
-#define CARD_SDMMC_BUS_WIDTH_4BIT
-
-#ifdef CARD_SDMMC_BUS_WIDTH_4BIT
-#define CARD_SDMMC_CLK_GPIO GPIO_NUM_38 // CLK pin
-#define CARD_SDMMC_CMD_GPIO GPIO_NUM_40 // MOSI pin or DI
-#define CARD_SDMMC_D0_GPIO  GPIO_NUM_39 // MISO pin or DO
-#define CARD_SDMMC_D1_GPIO  GPIO_NUM_41
-#define CARD_SDMMC_D2_GPIO  GPIO_NUM_48
-#define CARD_SDMMC_D3_GPIO  GPIO_NUM_47  // CS pin
-#else
-#define CARD_SDMMC_CLK_GPIO GPIO_NUM_38
-#define CARD_SDMMC_CMD_GPIO GPIO_NUM_40
-#define CARD_SDMMC_D0_GPIO GPIO_NUM_39
-#endif
-#endif // CONFIG_SD_CARD_MMC_INTERFACE
-
-#ifdef CONFIG_SD_CARD_SPI_INTERFACE
-#define CARD_SPI_MOSI_GPIO GPIO_NUM_40  // DI
-#define CARD_SPI_MISO_GPIO GPIO_NUM_39  // DO
-#define CARD_SPI_SCLK_GPIO GPIO_NUM_38  // CLK
-#define CARD_SPI_CS_GPIO   GPIO_NUM_47  // CS
-#endif // CONFIG_SD_CARD_SPI_INTERFACE
-
 #define AUDIO_INPUT_SAMPLE_RATE  24000
 #define AUDIO_OUTPUT_SAMPLE_RATE 24000
 
-// Audio I2S section (ES8311 codec)
+// Audio I2S section (INMP441 microphone / Max98357 amplifier)
 #define AUDIO_I2S_GPIO_MCLK      GPIO_NUM_4  //MCLK
 #define AUDIO_I2S_GPIO_BCLK      GPIO_NUM_5  //SCK
 #define AUDIO_I2S_GPIO_DIN       GPIO_NUM_6  //DIN
@@ -39,24 +14,23 @@
 #define AUDIO_I2S_GPIO_DOUT      GPIO_NUM_8  //DOUT
 #define AUDIO_CODEC_PA_PIN       GPIO_NUM_1  //PA
 
-// INMP441 I2S Microphone GPIO pins (alternative input)
+// INMP441 I2S Microphone GPIO pins
 #define INMP441_I2S_BCLK         GPIO_NUM_5  //SCK
 #define INMP441_I2S_WS           GPIO_NUM_7  //LRC
 #define INMP441_I2S_DIN          GPIO_NUM_6  //SD
 #define INMP441_VDD_PIN          GPIO_NUM_48 //VDD power control (optional)
 
-// Max98357 I2S Amplifier GPIO pins (alternative output)
+// Max98357 I2S Amplifier GPIO pins
 #define MAX98357_I2S_BCLK        GPIO_NUM_5  //BCLK
 #define MAX98357_I2S_WS          GPIO_NUM_7  //LRC
 #define MAX98357_I2S_DOUT        GPIO_NUM_8  //DIN
 #define MAX98357_SD_MODE_PIN     GPIO_NUM_1  //SD_MODE (shutdown control)
 #define MAX98357_GAIN_PIN        GPIO_NUM_48 //GAIN (9dB/12dB selection)
 
-// Audio I2C section
+// Audio I2C section (khong con ES8311)
 #define AUDIO_CODEC_I2C_NUM      I2C_NUM_0
 #define AUDIO_CODEC_I2C_SCL_PIN  GPIO_NUM_15
 #define AUDIO_CODEC_I2C_SDA_PIN  GPIO_NUM_16
-#define AUDIO_CODEC_ES8311_ADDR  ES8311_CODEC_DEFAULT_ADDR
 
 // Touchscreen section (FT6236G)
 #define TOUCH_I2C_NUM            I2C_NUM_0  // Shared audio I2C bus

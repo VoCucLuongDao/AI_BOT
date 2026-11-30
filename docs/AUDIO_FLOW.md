@@ -59,7 +59,8 @@ Thiết bị ở `kDeviceStateIdle`, `EnableWakeWordDetection(true)` +
 
 Hai đường vào khác:
 - **Nhấn nút BOOT** → `ToggleChatState()` → `StartListening()`.
-- **Text qua UART** → `SendTextQuery()` → `WakeWordInvoke()` (xem `docs/UART_TEXT_CHAT.md`).
+- **Text qua web** → `POST /api/chat` → `SendTextQuery()` gửi gói Xiaozhi
+  `listen/detect` với `mode: manual`; không bật mic hoặc gửi `listen/start`.
 
 ---
 

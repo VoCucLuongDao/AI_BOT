@@ -14,8 +14,9 @@ This project has been converted from ESP-IDF framework to PlatformIO ESP32-IDF f
 - `docs/HOAT_DONG.md` — runtime architecture: boot flow, device state machine,
   audio pipeline, conversation/MCP/OTA sequence diagrams, task & queue model,
   and a quick debugging lookup table (Vietnamese).
-- `docs/UART_TEXT_CHAT.md` — how to join WiFi and chat with the AI by typing over
-  the UART console (`src/uart_console.cc`). (Vietnamese)
+- `docs/WEB_CONSOLE.md` — the headless web UI: join AP `AI_BOT`, open
+  http://192.168.4.1 to configure WiFi/audio, chat with the AI and send
+  commands to the WROOM speaker (`src/web/`). (Vietnamese)
 - `docs/AUDIO_FLOW.md` — microphone → server → speaker pipeline: tasks, queues,
   sample rates, Opus framing, state gates and known failure modes. (Vietnamese)
 - `docs/WIFI_TCP_MUSIC_CONTROL.md` — UART commands forwarded over the S3
@@ -52,23 +53,30 @@ pio run --target upload && pio device monitor
 ## Project Structure
 
 - `src/` - Main source code (converted from main/ directory)
-  - `main.cc`, `application.*`, `uart_console.*`, `config.h` - entry point and
+  - `main.cc`, `application.*`, `config.h` - entry point and
     core application state (kept at `src/` root)
-  - `console/` - UART text console modules (`console_io` = UART/prompt/WROOM
-    link primitives, `console_commands` = all command handlers + `HandleLine`
-    dispatcher; `uart_console.cc` keeps the `UartConsole` class + RX task)
-  - `link/` - `bt_link.*`: Wi-Fi STA + TCP link to the ESP32-WROOM speaker
+  - `web/` - Headless web console: `web_console` (thread-safe chat/notify ring
+    buffer replacing the old UART console) + `web_server` (httpd :80, `/` UI,
+    `/api/*` endpoints, shares the httpd with OTA via `OtaServer::Attach`) +
+    embedded `index.html`
+  - `link/` - `bt_link.*`: Wi-Fi STA + SoftAP `AI_BOT` + TCP link to the
+    ESP32-WROOM speaker (also started by `web_server::Start`). The AP itself is
+    owned by `WifiStation::StartSoftAp()` in
+    `components/esp-wifi-connect/` — `BtLink::StartAccessPoint()` only
+    delegates, so a single module ever calls `esp_wifi_set_mode/config`.
+    `link/bt_link_protocol.h` is **generated** from `shared/bt_link_protocol.h`
+    by `scripts/sync_protocol.py` — never edit it by hand.
   - `audio/` - Audio codecs, processing, `s3_pcm_streamer` (mic -> Opus -> WROOM)
   - `system/` - `settings`, `system_info`, `device_state*` helpers
   - `ota/` - OTA client + local OTA HTTP server
   - `mcp/` - MCP server
   - `assets/` - Embedded assets code + data (`common`, `locales`, `web_browser`)
-  - `display/` - Display drivers (LCD, OLED, LVGL)
-  - `features/` - Music, video, weather, spectrum features
+  - `display/` - Headless `Display`/`NoDisplay` stub only (no LVGL, no drivers)
+  - `features/` - Music/radio features + `mcp_server_features` tools
   - `protocols/` - MQTT and WebSocket protocols
   - `led/` - LED control
   - `boards/` - Board-specific configurations (only `common/` +
-    `xiaozhi-ai-iot-vietnam-es3n28p-lcd-2.8/`; all other upstream boards were
+    `xiaozhi-ai`; all other upstream boards were
     removed — `src/CMakeLists.txt` and `src/Kconfig.projbuild` hard-code the
     single `BOARD_TYPE`)
 - `partitions/` - Partition table files
@@ -82,14 +90,14 @@ pio run --target upload && pio device monitor
 - Flash Size: 16MB (`board_build.flash_size = 16MB`)
 - PSRAM: Octal SPI at 80MHz (`CONFIG_SPIRAM_MODE_OCT=y`)
 - Partition Table: `partitions/v2/16m.csv`
-- Music playback reads from SD card (`esp32_sd_music`) or the WROOM BT speaker;
-  there is no `/music` SPIFFS partition anymore.
+- Music playback streams to the WROOM BT speaker over the S3 SoftAP/TCP link
+  (`bt_link`); there is no SD card or `/music` partition.
 - Assets partition: 8 MB (`assets` @ 0x800000) — holds embedded assets plus
   downloadable asset packs fetched over OTA
 - SDK Config: `sdkconfig.defaults` (single file)
 - C++ Standard: C++17
 - Compiler Flags: RTTI and Exceptions enabled
-- Target board type: `xiaozhi-ai-iot-vietnam-es3n28p-lcd-2.8`
+- Target board type: `xiaozhi-ai`
   (`CONFIG_BOARD_TYPE_XIAOZHI_AI_IOT_VIETNAM_ES3N28P_LCD_2_8=y`)
 
 ### Board Selection
@@ -108,13 +116,13 @@ All dependencies are managed through `src/idf_component.yml` using ESP Component
 PlatformIO will automatically handle these dependencies during build.
 
 Key dependencies include:
-- LVGL graphics library
 - ESP audio codec
 - ESP-SR (speech recognition)
-- Multiple LCD display drivers
-- Touch controller drivers
+- Opus encoder/decoder
 - LED strip control
-- MQTT/WebSocket protocols
+- Button driver
+- mmap assets
+- esp-ml307 network abstractions (http/mqtt/udp/web_socket headers)
 
 ## Notes
 
@@ -124,13 +132,43 @@ Key dependencies include:
 - Assets are embedded during build process
 - PSRAM is required for proper operation
 - AFE wake word is used by default for ESP32-S3
-- **LCD/touch removed**: the ES3N28P 2.8" LCD (ILI9341 + FT6236) is not used.
-  `GetDisplay()` returns `NoDisplay`; all `esp_lcd_*` panel drivers, touch
-  drivers and `components/` were removed from `src/idf_component.yml`,
-  `CONFIG_TOUCH_PANEL_ENABLE=n`. LVGL + `src/display/*` sources are kept
-  because display-agnostic features (music UI, QR, weather) still compile
-  against them. To re-enable a screen, restore the drivers in
-  `idf_component.yml` and the LCD init code (see git history).
+- **One Opus path to WROOM**: voice AI packets are forwarded without
+  re-encoding (`ForwardCompressedPacket`), while mic test and music/radio/local
+  PCM are encoded to 24 kHz mono Opus by `S3PcmStreamer`
+  (`PushPcm` from `SelectableAudioCodec::Write`). `OPUS_START`/`OPUS_END` go
+  over TCP; `OPUS_DATA` is a UDP datagram to `:3334` carrying
+  `[seq u16 LE][Opus frame]` with a framed-TCP fallback.
+  `EndCompressedStream()` is called from `AudioService::ResetDecoder()` and
+  when the selected output/test stream is stopped; disabling mic input does not
+  interrupt TTS output. The WROOM keeps A2DP in STREAMING for 10 s (music can resume instantly)
+  and then suspends it on its own.
+- **Shared wire protocol, generated copies**: `shared/bt_link_protocol.h` is the
+  single source of truth (magic `0xB7`, `BT_LINK_PROTOCOL_VERSION = 3`, sizes,
+  ports, AP credentials, message types, `bt_link_status_code_t`,
+  `bt_link_packet_t`, UDP prefix, `BT_LINK_UDP_MAX_PLC`).
+  `scripts/sync_protocol.py` writes `src/link/bt_link_protocol.h` and
+  `../AI_BOT_speaker_transfer/src/bt/bt_link_protocol.h`; `--check` verifies they
+  match. Never edit the generated copies or duplicate constants in `config.h` /
+  `bt_link.h`. Protocol v3 changed the wire format (STATUS payload is
+  `[code u8][text NUL]`, UDP gains a `seq` prefix) — **both firmwares must be
+  flashed together**; a version mismatch fails to parse instead of silently
+  half-working.
+- **Music pauses, radio stops, for a voice turn**: `SetDeviceState()` leaving
+  `idle` calls `PauseMusicForVoice()` + `StopOtherMedia(kMusic)` and returning to
+  `idle` calls `ResumeMusicAfterVoice()`. `AudioStreamPlayer::PauseStream()` only
+  blocks the playback task (the source keeps buffering), so music resumes exactly
+  where it left off; a live radio stream is stopped because resuming it later
+  would replay stale audio.
+- **Fully headless + no SD + no UART console**: the ES3N28P 2.8" LCD
+  (ILI9341 + FT6236), the SD card slot and the UART text console are all
+  unused; all related code is removed. `GetDisplay()` returns
+  `NoDisplay` — a no-op stub in `src/display/` that keeps the `Display*` call
+  sites compiling. LVGL, `esp_lvgl_port`, all `esp_lcd_*`/touch drivers,
+  video/mp4/QR/spectrum/weather-UI features, `sd_card`/`sdmmc`/`sdspi`,
+  `esp32_sd_music` and their managed components were deleted. The UART text
+  console was replaced by an embedded web UI (`src/web/`, http://192.168.4.1 —
+  see `docs/WEB_CONSOLE.md`). To re-enable any of these, restore everything
+  from git history.
 
 ## Embedded Assets (important)
 
@@ -139,9 +177,13 @@ ESP-IDF turns each `EMBED_FILES` / `EMBED_TXTFILES` entry into an assembly stub
 SCons *before* ninja runs, so those stubs must exist up-front. That is why the lists
 in `platformio.ini` exist:
 
-- `board_build.embed_files` — binary assets (`src/CMakeLists.txt` `EMBED_FILES`)
-- `board_build.embed_txtfiles` — text assets
-  (`managed_components/TienHuyIoT_esp-wifi-connect/CMakeLists.txt` `EMBED_TXTFILES`)
+- `board_build.embed_files` — binary assets (`src/CMakeLists.txt` `EMBED_FILES`:
+  locale sounds, common sounds, `assets/web_browser/*.html` for the OTA/assets
+  web UI served by `src/ota/ota_server.cc`)
+
+`board_build.embed_txtfiles` was removed — it only served the WiFi provisioning
+AP page, which no longer exists (`components/esp-wifi-connect` is a local
+component and embeds nothing).
 
 Without them the build fails with `Source '.pio/build/<env>/<name>.S' not found`.
 
@@ -177,9 +219,9 @@ and the matching list in `platformio.ini`.** The locale entries must match
     so warnings inside them (e.g. `esp_lvgl_port` calling the deprecated
     `esp_lcd_touch_get_coordinates()`) must be silenced at our layer — never by
     patching `managed_components/`.
-13. **Warning-free build**: current baseline is `0 warnings, 0 errors`, RAM 18.8 %,
-    Flash ~87.3 %. If a new `warning:` appears, find which TU/component emits it
-    before adding any `-Wno-*` flag.
+13. **Warning-free build**: current baseline is `0 warnings, 0 errors`, RAM ~21 %,
+    Flash ~69 % of the 4 MB app partition. If a new `warning:` appears, find which
+    TU/component emits it before adding any `-Wno-*` flag.
 
 ## Troubleshooting
 
@@ -194,20 +236,6 @@ git checkout -- sdkconfig.defaults
 Remove-Item sdkconfig.esp32-s3-n16r8-idf -Force
 pio run
 ```
-
-> `include/lv_conf.h` is **not** used by this build: `CONFIG_LV_CONF_SKIP=y` makes
-> LVGL ignore it and take every option from Kconfig / `sdkconfig.defaults`. The file
-> is kept for reference (and lives in `include/`, which is on the include path) but
-> it does not affect the build — editing it changes nothing.
-
-### `warning: "_IO" redefined` (esp_video vs lwIP)
-
-`managed_components/espressif__esp_video/include/linux/ioctl.h` defines
-`_IO`/`_IOR`/`_IOW`/`_IOWR` unconditionally, while lwIP's `sockets.h` already
-defines them. TUs that include both (e.g. `lvgl_display.cc`) get macro
-redefinition warnings. **Do not patch the managed component** — the
-push_macro/pop_macro guard lives in our own
-`src/display/lvgl_display/jpg/image_to_jpeg.h`.
 
 ### `_Null` + `str` TypeError in verbose builds
 
@@ -226,7 +254,45 @@ normal `pio run`.
 - Kconfig warnings are printed on stderr by the confgen step, so plain
   `pio run 2>&1 | Out-File` output may hide or mangle them; capture with
   `cmd /c "pio run > log.txt 2>&1"` when debugging Kconfig.
-- Firmware flash usage is ~87 % of the 4 MB app partition — remaining headroom is small.
+- Firmware flash usage is ~69 % of the 4 MB app partition after the LCD/LVGL removal.
+- **WROOM A2DP dies with `no buffer TxCnt 0` when its internal heap cannot give a
+  4112 B contiguous block** (`BTC_MEDIA_AA_BUF_SIZE` = 4096+16, one per SBC
+  packet, up to 27 queued ≈ 108 KB). Signature on the S3 UART/web log:
+  `E BT_APPL: ERROR btc_media_aa_prep_sbc_2_send no buffer TxCnt 0` +
+  `E BT_OSI: malloc failed (caller=0x400f966b size=4112)` every ~30 ms while
+  `opus:` still reports a full ring. The fix lives in the WROOM firmware
+  (`D:\git\AI_BOT_speaker_transfer`): WiFi dynamic TX buffers 16→8→6 (RX 8→6),
+  a `heap: free/block/min` status line, `feed: ... heap/block/32bit`, the
+  `ESP_COEX_BT_ST_A2DP_STREAMING` status bit (bluedroid never sets it, so coex
+  stayed in "balance" and Wi-Fi starved the A2DP ACL link), the Opus decode
+  task stack kept at **10 KB** (`stack HWM=1748 B` is *free* of 10 KB, i.e.
+  ~8.5 KB used — cutting it to 5 KB overflows: `stack HWM=0` +
+  `RTCWDT_RTC_RESET`), and
+  `check_a2dp_stall()` which
+  suspend/resumes A2DP to flush TxAaQ. The decisive part is a **two-line IDF
+  patch** outside the repo: `BTC_MEDIA_AA_BUF_SIZE` 4112→**768** (the buffer
+  only ever holds the sink MTU, 666 B; 768 also fits the 1024-byte free blocks
+  that remain when the heap is fragmented — 1040 did not, so `malloc(1040)`
+  failed with `block lon nhat 1024`) and `MAX_OUTPUT_A2DP_SRC_FRAME_QUEUE_SZ`
+  27→12. Re-apply after any ESP-IDF upgrade with
+  `python scripts/patch_idf_a2dp_buf.py` (`--check` to verify). See that repo's
+  `docs/WIFI_TCP_CONTROL.md`. Do **not** try to disable
+  `CONFIG_BT_AVRCP_CT_COVER_ART_ENABLED` — IDF 5.5.0 fails to compile
+  `btc_avrc.c` without it.
+- **Wi-Fi STA auth can fail right after the AP channel switch**: switching to a
+  router on another channel makes the driver move the SoftAP (CSA); the first
+  `auth` then fails instantly (`wifi:state: auth -> init (0x8a0)`) and the
+  driver does **not** retry. `WifiStation::TryConnect()` now re-issues
+  `esp_wifi_connect()` up to `TEST_CONNECT_MAX_RETRY` (4) times from the
+  `WIFI_EVENT_STA_DISCONNECTED` handler, guarded by `test_connect_issued_` so
+  the disconnect caused by its own `esp_wifi_disconnect()` is ignored. Without
+  this, a switch could report failure after the full 12 s timeout even though
+  the same AP connected fine on the next attempt. The AP channel *must* follow
+  the STA (single radio), so the web UI client always drops ~1–2 s per switch —
+  that is why the UI polls `/api/state` instead of trusting one `fetch()`.
+- `src/display/display.cc` (the `NoDisplay` stub) logs what *would* be shown at
+  `ESP_LOGI`, not `ESP_LOGW` — those lines are traces, not warnings, and used to
+  drown real warnings in the serial log.
 - `scripts/pre_build.py` runs on every build and regenerates `src/assets/lang_config.h`.
   It now restores the old mtime when the generated content is identical, so a
   no-op build stays incremental (a fresh mtime dragged most of the project into a

@@ -1,6 +1,7 @@
 #include "es8374_audio_codec.h"
 
 #include <esp_log.h>
+#include <driver/gpio.h>
 
 #define TAG "Es8374AudioCodec"
 

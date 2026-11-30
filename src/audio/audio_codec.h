@@ -21,7 +21,6 @@ enum class AudioInputType : uint8_t {
     kUnknown = 0,
     kUart = 1,
     kInmp441 = 2,
-    kEs8311 = 3,
 };
 
 enum class AudioOutputType : uint8_t {
@@ -29,7 +28,7 @@ enum class AudioOutputType : uint8_t {
     kUart = 1,
     kWroom = 2,
     kMax98357 = 3,
-    kEs8311 = 4,
+    kNone = 4,
 };
 
 class AudioCodec {
@@ -59,6 +58,12 @@ public:
     virtual bool SetAudioOutputType(AudioOutputType type);
     virtual AudioInputType GetAudioInputType() const;
     virtual AudioOutputType GetAudioOutputType() const;
+    virtual bool IsOutputReady() const { return output_enabled_; }
+    virtual size_t GetMicWaveform(int16_t* samples, size_t capacity) const {
+        (void)samples;
+        (void)capacity;
+        return 0;
+    }
 
     /* Codec co the tu xu ly goi audio da nen (Opus) thay vi nhan PCM:
      * tra ve true neu packet da duoc gui di (vd: forward sang WROOM),

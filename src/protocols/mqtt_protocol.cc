@@ -231,6 +231,16 @@ bool MqttProtocol::OpenAudioChannel() {
     std::lock_guard<std::mutex> lock(channel_mutex_);
     auto network = Board::GetInstance().GetNetwork();
     udp_ = network->CreateUdp(2);
+    if (udp_ == nullptr) {
+        ESP_LOGE(TAG, "Failed to create UDP audio transport");
+        if (!session_id_.empty()) {
+            SendText("{\"session_id\":\"" + session_id_ + "\",\"type\":\"goodbye\"}");
+            session_id_.clear();
+        }
+        SetError(Lang::Strings::SERVER_ERROR);
+        return false;
+    }
+
     udp_->OnMessage([this](const std::string& data) {
         /*
          * UDP Encrypted OPUS Packet Format:
@@ -277,7 +287,16 @@ bool MqttProtocol::OpenAudioChannel() {
         last_incoming_time_ = std::chrono::steady_clock::now();
     });
 
-    udp_->Connect(udp_server_, udp_port_);
+    if (!udp_->Connect(udp_server_, udp_port_)) {
+        ESP_LOGE(TAG, "Failed to connect UDP audio transport");
+        udp_.reset();
+        if (!session_id_.empty()) {
+            SendText("{\"session_id\":\"" + session_id_ + "\",\"type\":\"goodbye\"}");
+            session_id_.clear();
+        }
+        SetError(Lang::Strings::SERVER_ERROR);
+        return false;
+    }
 
     if (on_audio_channel_opened_ != nullptr) {
         on_audio_channel_opened_();

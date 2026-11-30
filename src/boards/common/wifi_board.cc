@@ -10,7 +10,6 @@
 #include <esp_network.h>
 #include <esp_log.h>
 
-#include <font_awesome.h>
 #include <wifi_station.h>
 #include <ssid_manager.h>
 #include <esp_system.h>
@@ -25,7 +24,7 @@ std::string WifiBoard::GetBoardType() {
 }
 
 void WifiBoard::StartNetwork() {
-    /* Khong con che do AP cau hinh (TienHuyIoT-XXXX): WiFi duoc cai dat qua
+    /* Khong con che do AP cau hinh: WiFi duoc cai dat qua
      * console 'wifi <ssid> <password>'. Station van chay nen va tu connect
      * khi AP da luu xuat hien lai. */
     auto display = Board::GetInstance().GetDisplay();
@@ -65,19 +64,19 @@ NetworkInterface* WifiBoard::GetNetwork() {
 const char* WifiBoard::GetNetworkStateIcon() {
     auto& wifi_station = WifiStation::GetInstance();
     if (!wifi_station.IsConnected()) {
-        return FONT_AWESOME_WIFI_SLASH;
+        return "wifi-off";
     }
     wifi_ap_record_t ap_info;
     if (!WifiStaGetApInfo(&ap_info)) {
-        return FONT_AWESOME_WIFI_SLASH;
+        return "wifi-off";
     }
     int8_t rssi = ap_info.rssi;
     if (rssi >= -60) {
-        return FONT_AWESOME_WIFI;
+        return "wifi";
     } else if (rssi >= -70) {
-        return FONT_AWESOME_WIFI_FAIR;
+        return "wifi-fair";
     } else {
-        return FONT_AWESOME_WIFI_WEAK;
+        return "wifi-weak";
     }
 }
 
@@ -153,19 +152,8 @@ std::string WifiBoard::GetDeviceStatusJson() {
     }
     cJSON_AddItemToObject(root, "audio_speaker", audio_speaker);
 
-    // Screen brightness
-    auto backlight = board.GetBacklight();
+    // Screen (no display/backlight on this board)
     auto screen = cJSON_CreateObject();
-    if (backlight) {
-        cJSON_AddNumberToObject(screen, "brightness", backlight->brightness());
-    }
-    auto display = board.GetDisplay();
-    if (display && display->height() > 64) { // For LCD display only
-        auto theme = display->GetTheme();
-        if (theme != nullptr) {
-            cJSON_AddStringToObject(screen, "theme", theme->name().c_str());
-        }
-    }
     cJSON_AddItemToObject(root, "screen", screen);
 
     // Battery

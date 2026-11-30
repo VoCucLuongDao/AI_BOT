@@ -44,12 +44,25 @@ typedef struct {
 } esp_vorbis_dec_cfg_t;
 
 /**
+ * @brief  Default decoder configuration for VORBIS
+ *
+ * @note  If user want to success decode for VORBIS, `info_header`, `info_size`, `setup_header`, `setup_size` must set
+ */
+#define ESP_VORBIS_DEC_CONFIG_DEFAULT() {  \
+    .info_header  = NULL,                  \
+    .info_size    = 0,                     \
+    .setup_header = NULL,                  \
+    .setup_size   = 0,                     \
+}
+
+/**
  * @brief  Default decoder operations for VORBIS
  */
-#define ESP_VORBIS_DEC_DEFAULT_OPS() { \
-    .open = esp_vorbis_dec_open,       \
-    .decode = esp_vorbis_dec_decode,   \
-    .close = esp_vorbis_dec_close,     \
+#define ESP_VORBIS_DEC_DEFAULT_OPS() {  \
+    .open   = esp_vorbis_dec_open,      \
+    .decode = esp_vorbis_dec_decode,    \
+    .reset  = esp_vorbis_dec_reset,     \
+    .close  = esp_vorbis_dec_close,     \
 }
 
 /**
@@ -100,6 +113,25 @@ esp_audio_err_t esp_vorbis_dec_open(void *cfg, uint32_t cfg_sz, void **dec_handl
  */
 esp_audio_err_t esp_vorbis_dec_decode(void *dec_handle, esp_audio_dec_in_raw_t *raw, esp_audio_dec_out_frame_t *frame,
                                       esp_audio_dec_info_t *dec_info);
+
+/**
+ * @brief  Reset of VORBIS decoder to its initial state
+ *
+ * @note  Reset mostly do following action:
+ *          - Reset internal processing state
+ *          - Flushing cached input or output buffer
+ *        After reset, user can reuse the handle without re-open which may time consuming
+ *        Typically use cases like: Seeking in same audio stream
+ *        This API is not thread-safe, avoid call it during processing
+ *
+ * @param[in]  dec_handle  Decoder handle
+ *
+ * @return
+ *       - ESP_AUDIO_ERR_OK                 On success
+ *       - ESP_AUDIO_ERR_FAIL               Fail to reset decoder
+ *       - ESP_AUDIO_ERR_INVALID_PARAMETER  Invalid parameter
+ */
+esp_audio_err_t esp_vorbis_dec_reset(void *dec_handle);
 
 /**
  * @brief  Close VORBIS decoder

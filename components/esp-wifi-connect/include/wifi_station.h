@@ -42,6 +42,15 @@ public:
     bool TryConnect(const std::string& ssid, const std::string& password,
                     int timeout_ms = 15000);
 
+    /* SoftAP: WifiStation la chu so huu DUY NHAT cua esp_wifi (init/mode/
+     * start). bt_link yeu cau AP qua day thay vi tu goi esp_wifi_set_mode()
+     * / esp_netif_create_default_wifi_ap() (hai chu so huu tren cung stack
+     * tung lam STA bi restart va mat scan chain).
+     * Goi sau Start(). Idempotent. */
+    bool StartSoftAp(const char* ssid, const char* password,
+                     uint8_t channel = 1, uint8_t max_connection = 4);
+    bool IsSoftApStarted() const { return soft_ap_started_; }
+
     /* Tam dung reconnect/scan-chain tu dong de cho phep scan thu cong
      * (console cm01). Khi STA dang trong chu ky connect toi mang da luu,
      * moi scan_start deu bi driver abort -> 0 AP. Goi Resume() khi xong
@@ -61,6 +70,8 @@ private:
     esp_event_handler_instance_t instance_any_id_ = nullptr;
     esp_event_handler_instance_t instance_got_ip_ = nullptr;
     esp_netif_t* station_netif_ = nullptr;
+    esp_netif_t* ap_netif_ = nullptr;          /* tao khi StartSoftAp() duoc goi */
+    volatile bool soft_ap_started_ = false;
     std::string ssid_;
     std::string password_;
     std::string ip_address_;
@@ -70,6 +81,8 @@ private:
      * console) -> bat buoc volatile de khong doc gia tri stale. */
     volatile int reconnect_count_ = 0;
     volatile bool test_connect_ = false;   /* TryConnect() dang chay: chan auto-reconnect/StartConnect */
+    volatile bool test_connect_issued_ = false; /* da goi esp_wifi_connect() cua TryConnect */
+    volatile int test_retry_ = 0;          /* so lan thu lai trong TryConnect() */
     volatile bool suspend_ = false;        /* Suspend() dang giu: khong reconnect/scan-chain */
     std::function<void(const std::string& ssid)> on_connect_;
     std::function<void(const std::string& ssid)> on_connected_;

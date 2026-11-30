@@ -13,8 +13,6 @@
 
 class Esp32Music;
 class Esp32Radio;
-class Esp32SdMusic;
-class VideoPlayer;
 
 /**
  * @brief Static helper that registers MCP tools per media component.
@@ -24,27 +22,11 @@ class VideoPlayer;
  */
 class McpFeatureTools {
 public:
-    /**
-     * @brief Network / QR code tool.
-     *
-     * @param overlay_cb  Optional callback fired with `true` when the QR
-     *                    canvas appears and `false` when it is cleared.
-     *                    Use it to hide/restore the host display's normal UI.
-     */
-    static void RegisterIp2QrCodeTool(
-        std::function<void(bool)> overlay_cb = nullptr);
-
     /** Online music tools (play_song, set_display_mode). */
     static void RegisterMusicTools(Esp32Music* music);
 
     /** Radio tools (play_station, play_url, stop, get_stations, set_display_mode). */
     static void RegisterRadioTools(Esp32Radio* radio);
-
-    /** SD card music tools (playback, mode, track, directory, search, etc.). */
-    static void RegisterSdMusicTools(Esp32SdMusic* sd_music);
-
-    /** SD card video tools (play_video). */
-    static void RegisterSdVideoTools(VideoPlayer* video);
 
 private:
     McpFeatureTools() = delete;

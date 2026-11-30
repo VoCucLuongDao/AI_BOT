@@ -17,9 +17,13 @@ class OtaServer {
   OtaServer(const OtaServer&) = delete;
   OtaServer& operator=(const OtaServer&) = delete;
 
-  // Starts the OTA web server.
+  // Starts the OTA web server on its own httpd instance.
   // Returns ESP_OK on success, ESP_FAIL otherwise.
   esp_err_t Start(int port = 80);
+
+  // Registers the /ota and /assets routes on an existing httpd server
+  // (used by WebServer so UI + OTA share port 80).
+  esp_err_t Attach(httpd_handle_t server);
 
   // Stops the OTA web server.
   void Stop();

@@ -17,10 +17,12 @@ extern "C" {
 #include "opus.h"
 }
 
+#include "opus_resampler.h"
+
 #include "audio_codec.h"
 #include "bt_link.h"
 #include "board.h"
-#include "uart_console.h"
+#include "web/web_console.h"
 
 namespace {
 
@@ -38,6 +40,11 @@ constexpr size_t   kOpusFramePcmBytes =
 constexpr int      kOpusBitrate  = 24000;      /* bps mono: du cho giong noi */
 constexpr size_t   kOpusOutBytes = 512;        /* 1 frame Opus toi da */
 constexpr size_t   kFifoBytes    = 96 * 1024;  /* ~2 s PCM 24k mono (PSRAM) */
+/* FIFO rieng cho nguon nhac/radio (PushPcm): chi can hap thu jitter, KHONG
+ * can dem 2 s. Task drain dung nhip 20 ms/frame nen moi backlog deu la do
+ * tre VINH VIEN (FIFO luon day -> PushPcm block moi lan ghi). 24 KB ~ 0.5 s:
+ * du jitter, giam do tre va giam doan audio cu con lai khi doi bai. */
+constexpr size_t   kPcmFifoBytes = 24 * 1024;
 
 /* Stack task phai chua opus_encode (CELT fixed-point, alloca ~20-25 KB
  * o 24 kHz mono). Dat trong PSRAM 64 KB; fallback internal 40/32 KB. */
@@ -181,6 +188,31 @@ struct PcmFifo {
     }
 };
 
+/* ------------------- Nguon PCM thu 2: music/radio ------------------- */
+/* Cung encoder 24 kHz mono voi mic, nhung du lieu do AudioCodec::Write
+ * day vao (PushPcm) thay vi doc I2S. FIFO + mutex rieng vi producer la
+ * task audio player, khong phai task stream. */
+constexpr int      kPcmBitrate       = 32000;   /* bps mono: du cho nhac */
+/* Complexity 3 giong nhu mic stream: do duoc complexity 5 > 20 ms/frame
+ * tren S3 -> vuot chu ky 20 ms, task chiem 100% CPU va TWDT ban. */
+constexpr int      kPcmComplexity    = 3;
+constexpr int      kPcmIdleStopMs    = 2000;    /* het nhac -> OPUS_END */
+constexpr int      kPcmMaxPushWaitMs = 250;     /* backpressure toi da */
+constexpr int64_t  kPcmLaunchRetryUs = 3000000; /* 3 s sau khi launch fail */
+
+PcmFifo            s_pcm_fifo;                  /* 24 kHz mono, PSRAM */
+SemaphoreHandle_t  s_pcm_mutex;
+volatile bool      s_pcm_source;      /* true = task dang phuc vu s_pcm_fifo */
+volatile bool      s_pcm_restart;     /* phai gui lai OPUS_START */
+volatile bool      s_pcm_launching;   /* dang tao task, tranh launch trung */
+volatile bool      s_voice_active;    /* voice AI dang forward Opus */
+volatile int64_t   s_pcm_last_push_us;
+int64_t            s_pcm_launch_block_us;
+OpusResampler      s_pcm_resampler;
+int                s_pcm_resampler_rate;
+int16_t*           s_pcm_rs_buf;
+size_t             s_pcm_rs_cap;      /* samples */
+
 constexpr int kMicChunkSamples = 960;   /* 40 ms @ 24 kHz mono */
 constexpr size_t kMicChunkBytes =
     kMicChunkSamples * sizeof(int16_t);  /* 1920 B */
@@ -198,7 +230,7 @@ int MicStep(int16_t* mic_buf, PcmFifo& fifo) {
         vTaskDelay(pdMS_TO_TICKS(1));
         return 0;
     }
-    /* Media OFF -> AudioService tat codec input sau ~15 s khong hoat dong.
+    /* Mic idle -> AudioService tat codec input sau ~15 s khong hoat dong.
      * Mic stream doc codec truc tiep (khong qua AudioService) nen phai tu
      * bat lai I2S RX, neu khong mic se im lang giua chung. */
     if (!codec->input_enabled()) {
@@ -257,47 +289,63 @@ int MicStepTimed(int16_t* mic_buf, PcmFifo& fifo) {
     return rc;
 }
 
+/* Tao Opus encoder 24 kHz mono, uu tien INTERNAL RAM (PSRAM board nay
+ * marginal - IDFGH-17930), fallback PSRAM. Dung chung cho mic (VOIP) va
+ * nhac/radio (AUDIO) de hai duong khong lech cau hinh.
+ * Complexity 5 encode ~20+ ms/frame tren S3 -> vuot chu ky 20 ms,
+ * vTaskDelayUntil luon overdue -> task chiem 100% CPU0, IDLE0 chet doi va
+ * TWDT ban moi 10 s. Complexity 3 du chat luong o 24-32 kbps ma chi ~5-8 ms. */
+OpusEncoder* CreateEncoder(int application, int bitrate, int complexity,
+                           int signal) {
+    OpusEncoder* enc = static_cast<OpusEncoder*>(
+        heap_caps_malloc(opus_encoder_get_size(kOutChannels),
+                         MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
+    if (enc == nullptr) {
+        enc = static_cast<OpusEncoder*>(
+            heap_caps_malloc(opus_encoder_get_size(kOutChannels),
+                             MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+        if (enc != nullptr) {
+            ESP_LOGW(TAG, "Encoder state o PSRAM (internal RAM khong du block)");
+        }
+    }
+    if (enc == nullptr) {
+        ESP_LOGE(TAG, "Khong cap phat duoc Opus encoder");
+        return nullptr;
+    }
+    const int err = opus_encoder_init(enc, kOutRate, kOutChannels, application);
+    if (err != OPUS_OK) {
+        ESP_LOGE(TAG, "opus_encoder_init failed: %d", err);
+        heap_caps_free(enc);
+        return nullptr;
+    }
+    opus_encoder_ctl(enc, OPUS_SET_BITRATE(bitrate));
+    opus_encoder_ctl(enc, OPUS_SET_COMPLEXITY(complexity));
+    opus_encoder_ctl(enc, OPUS_SET_SIGNAL(signal));
+    return enc;
+}
+
 void RunMicStream() {
     s_dbg_last_us = esp_timer_get_time();
     PcmFifo fifo;
     if (!fifo.Init(kFifoBytes)) {
         ESP_LOGE(TAG, "Khong cap phat duoc FIFO PCM %u byte",
                  static_cast<unsigned>(kFifoBytes));
-        UartConsole::Notify("[PCM] Khong du RAM cho buffer PCM.");
+        web_console::Notify("[PCM] Khong du RAM cho buffer PCM.");
         return;
     }
 
-    /* Opus encoder: 24 kHz mono, frame 20 ms, 24 kbps -> ~3 KB/s.
-     * State ~25 KB dat trong INTERNAL RAM (khong phai PSRAM): board nay
-     * co PSRAM AP gen3 marginal (S3 rev v0.2, IDFGH-17930) -> PSRAM heap
-     * thinh thoang bi corrupt boi traffic mang/PSRAM dong thoi; encoder
-     * la nan nhan lap lai nhieu nhat (silk/celt crash doc pointer rac).
-     * opus_encoder_init tren buffer tu cap cho phep chon heap. */
-    int opus_err = OPUS_OK;
-    OpusEncoder* opus_enc = static_cast<OpusEncoder*>(
-        heap_caps_malloc(opus_encoder_get_size(kOutChannels),
-                         MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
-    const bool enc_internal = (opus_enc != nullptr);
-    if (!enc_internal) {
-        /* Internal RAM phan manh (khong con block ~25KB lien tuc) ->
-         * fallback PSRAM: van dung duoc, chi mat lop bao ve corruption. */
-        opus_enc = static_cast<OpusEncoder*>(
-            heap_caps_malloc(opus_encoder_get_size(kOutChannels),
-                             MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
-    }
-    if (opus_enc != nullptr) {
-        opus_err = opus_encoder_init(opus_enc, kOutRate, kOutChannels,
-                                     OPUS_APPLICATION_VOIP);
-    }
-    if (opus_enc == nullptr || opus_err != OPUS_OK) {
-        ESP_LOGE(TAG, "opus_encoder_init failed: %d", opus_err);
-        UartConsole::Notify("[PCM] Khong khoi tao duoc Opus encoder.");
-        heap_caps_free(opus_enc);
+    /* Opus encoder: 24 kHz mono, frame 20 ms. State ~25 KB dat trong
+     * INTERNAL RAM (khong phai PSRAM): board nay co PSRAM AP gen3 marginal
+     * (S3 rev v0.2, IDFGH-17930) -> PSRAM heap thinh thoang bi corrupt boi
+     * traffic mang/PSRAM dong thoi; encoder la nan nhan lap lai nhieu nhat
+     * (silk/celt crash doc pointer rac). opus_encoder_init tren buffer tu
+     * cap cho phep chon heap. */
+    OpusEncoder* opus_enc = CreateEncoder(OPUS_APPLICATION_VOIP, kOpusBitrate,
+                                          3, OPUS_SIGNAL_VOICE);
+    if (opus_enc == nullptr) {
+        web_console::Notify("[PCM] Khong khoi tao duoc Opus encoder.");
         heap_caps_free(fifo.buf);
         return;
-    }
-    if (!enc_internal) {
-        ESP_LOGW(TAG, "Encoder state o PSRAM (internal RAM khong du block)");
     }
     ESP_LOGI(TAG, "Opus encoder: %d Hz, %d ch, %d byte state, %d kbps",
              kOutRate, kOutChannels, opus_encoder_get_size(kOutChannels),
@@ -307,13 +355,6 @@ void RunMicStream() {
     ESP_LOGI(TAG, "Addr: fifo=%p stack=%p", fifo.buf,
              s_task_slot >= 0 ? static_cast<void*>(s_task_stack[s_task_slot])
                               : nullptr);
-    opus_encoder_ctl(opus_enc, OPUS_SET_BITRATE(kOpusBitrate));
-    /* Complexity 5 encode ~20+ ms/frame tren S3 -> vuot chu ky 20 ms,
-     * vTaskDelayUntil luon overdue -> task chiem 100% CPU0, IDLE0 chet
-     * doi va TWDT ban each 10 s. Complexity 3 du chat luong cho giong noi
-     * 24 kbps ma encode ~5-8 ms. */
-    opus_encoder_ctl(opus_enc, OPUS_SET_COMPLEXITY(3));
-    opus_encoder_ctl(opus_enc, OPUS_SET_SIGNAL(OPUS_SIGNAL_VOICE));
 
     /* OPUS_START: [0]=channels, [1..2]=sample_rate (LE). */
     const uint8_t opus_start[3] = {
@@ -329,7 +370,7 @@ void RunMicStream() {
     } else if (!BtLink::SendPcmPacket(BT_LINK_MSG_OPUS_START, opus_start,
                                      sizeof(opus_start))) {
         ESP_LOGE(TAG, "Khong gui duoc OPUS_START toi WROOM");
-        UartConsole::Notify("[PCM] WROOM chua ket noi (chay cm04/cmc05 truoc).");
+        web_console::Notify("[PCM] WROOM chua ket noi TCP - kiem tra WROOM da bat va cung AP AI_BOT.");
         opus_encoder_destroy(opus_enc);
         heap_caps_free(fifo.buf);
         return;
@@ -348,15 +389,15 @@ void RunMicStream() {
     }
     if (!BtLink::WroomTcpConnected() && !s_stop_requested) {
         ESP_LOGW(TAG, "TCP toi WROOM roi truoc khi A2DP ready; dung stream");
-        UartConsole::Notify("[PCM] Mat ket noi WROOM; da dung stream.");
+        web_console::Notify("[PCM] Mat ket noi WROOM; da dung stream.");
         BtLink::SendPcmPacket(BT_LINK_MSG_PCM_STOP, nullptr, 0);
         opus_encoder_destroy(opus_enc);
         heap_caps_free(fifo.buf);
         return;
     }
 
-    UartConsole::Notify("[PCM] Mic INMP441 -> bandpass -> Opus 24k mono -> WROOM -> Bluetooth");
-    UartConsole::Notify("[PCM] Noi thu vao mic; dung bang 'stop' hoac cm03.");
+    web_console::Notify("[PCM] Mic INMP441 -> bandpass -> Opus 24k mono -> WROOM -> Bluetooth");
+    web_console::Notify("[PCM] Noi thu vao mic; dung bang lenh stop tren web.");
 
     uint64_t packets = 0;
     uint64_t bytes_sent = 0;
@@ -395,7 +436,7 @@ void RunMicStream() {
              static_cast<void*>(opus_enc));
     if (opus_pcm == nullptr || opus_out == nullptr || mic_buf == nullptr) {
         ESP_LOGE(TAG, "Khong du RAM cho buffer Opus");
-        UartConsole::Notify("[PCM] Khong du RAM cho buffer Opus.");
+        web_console::Notify("[PCM] Khong du RAM cho buffer Opus.");
         heap_caps_free(opus_pcm);
         heap_caps_free(opus_out);
         heap_caps_free(mic_buf);
@@ -433,7 +474,7 @@ void RunMicStream() {
             if (!link_was_down) {
                 link_was_down = true;
                 link_down_since_us = esp_timer_get_time();
-                UartConsole::Notify("[PCM] MAT KET NOI WROOM - stream tam dung gui, cho noi lai...");
+                web_console::Notify("[PCM] MAT KET NOI WROOM - stream tam dung gui, cho noi lai...");
             }
         } else {
         int enc_len;
@@ -470,7 +511,7 @@ void RunMicStream() {
                 if (!link_was_down) {
                     link_was_down = true;
                     link_down_since_us = esp_timer_get_time();
-                    UartConsole::Notify("[PCM] MAT KET NOI WROOM - stream tam dung gui, cho noi lai...");
+                    web_console::Notify("[PCM] MAT KET NOI WROOM - stream tam dung gui, cho noi lai...");
                 }
             } else {
                 const uint32_t epoch = BtLink::ConnectionEpoch();
@@ -491,7 +532,7 @@ void RunMicStream() {
                         std::snprintf(note, sizeof(note),
                                       "[PCM] WROOM TCP moi - da gui lai OPUS_START, stream tiep tuc (mat link %llds).",
                                       static_cast<long long>(down_s));
-                        UartConsole::Notify(note);
+                        web_console::Notify(note);
                     } else {
                         /* TCP rot dung luc nay: khong giet stream, danh dau
                          * down - frame sau se thu OPUS_START lai. */
@@ -589,9 +630,9 @@ void RunMicStream() {
         BtLink::SendPcmPacket(BT_LINK_MSG_PCM_STOP, nullptr, 0);
         if (failed) {
             ESP_LOGE(TAG, "Opus stream failed sau %llu goi", packets);
-            UartConsole::Notify("[PCM] Gui Opus that bai; xem log S3.");
+            web_console::Notify("[PCM] Gui Opus that bai; xem log S3.");
         } else {
-            UartConsole::Notify("[PCM] Da dung mic stream.");
+            web_console::Notify("[PCM] Da dung mic stream.");
         }
     } else {
         BtLink::SendPcmPacket(BT_LINK_MSG_OPUS_END, nullptr, 0);
@@ -607,8 +648,156 @@ void RunMicStream() {
     heap_caps_free(fifo.buf);
 }
 
+/* --------------------- PCM (music/radio) -> WROOM --------------------- */
+/* Nguong don gian hon mic: khong prefill, khong doc I2S, khong debug stall.
+ * Nhip 20 ms/frame; tu gui OPUS_END khi khong con du lieu trong
+ * kPcmIdleStopMs de WROOM suspend A2DP sach. */
+void RunPcmStream() {
+    OpusEncoder* opus_enc = CreateEncoder(OPUS_APPLICATION_AUDIO, kPcmBitrate,
+                                          kPcmComplexity, OPUS_SIGNAL_MUSIC);
+    if (opus_enc == nullptr) {
+        /* Khong co encoder = nhac/radio se im lang du player van chay:
+         * bao ro tren web thay vi de nguoi dung doan. */
+        web_console::Notify("[PCM] Khong tao duoc Opus encoder cho nhac/radio (thieu RAM?).");
+        return;
+    }
+
+    int16_t* frame = static_cast<int16_t*>(
+        heap_caps_malloc(kOpusFramePcmBytes,
+                         MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
+    uint8_t* out = static_cast<uint8_t*>(
+        heap_caps_malloc(kOpusOutBytes,
+                         MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
+    if (frame == nullptr || out == nullptr) {
+        ESP_LOGE(TAG, "Khong du RAM cho buffer Opus PCM");
+        heap_caps_free(frame);
+        heap_caps_free(out);
+        opus_encoder_destroy(opus_enc);
+        return;
+    }
+
+    const uint8_t opus_start[3] = {
+        1,
+        static_cast<uint8_t>(kOutRate & 0xFF),
+        static_cast<uint8_t>((kOutRate >> 8) & 0xFF),
+    };
+    uint32_t link_epoch = BtLink::ConnectionEpoch();
+    bool start_sent = false;
+    auto send_start = [&]() -> bool {
+        if (!BtLink::WroomTcpConnected()) {
+            return false;
+        }
+        BtLink::ResetOpusA2dpReady();
+        if (!BtLink::SendPcmPacket(BT_LINK_MSG_OPUS_START, opus_start,
+                                   sizeof(opus_start))) {
+            return false;
+        }
+        link_epoch = BtLink::ConnectionEpoch();
+        s_pcm_restart = false;
+        start_sent = true;
+        return true;
+    };
+    send_start();
+    /* Cho A2DP stream that su (toi da 5 s) truoc khi bom DATA: neu bom som
+     * ring WROOM day -> mat ~0.5-2 s dau. Loi/timeout thi van thu tiep. */
+    for (int i = 0; i < 250 && !BtLink::OpusA2dpReady() &&
+                        BtLink::WroomTcpConnected() && !s_stop_requested; ++i) {
+        vTaskDelay(pdMS_TO_TICKS(20));
+    }
+    ESP_LOGI(TAG, "PCM -> WROOM: %d Hz mono, %d kbps, complexity %d",
+             kOutRate, kPcmBitrate / 1000, kPcmComplexity);
+
+    TickType_t next_wake = xTaskGetTickCount();
+    uint64_t packets = 0;
+    while (!s_stop_requested) {
+        if (s_paused) {
+            vTaskDelay(pdMS_TO_TICKS(20));
+            next_wake = xTaskGetTickCount();
+            continue;
+        }
+        /* Voice AI dang chiem stream: im hoan toan, nhuong decoder WROOM. */
+        if (s_voice_active) {
+            vTaskDelay(pdMS_TO_TICKS(10));
+            next_wake = xTaskGetTickCount();
+            continue;
+        }
+        /* TCP moi (WROOM reconnect) hoac bi yeu cau restart (voice vua
+         * ket thuc): OPUS_START lai truoc khi bom DATA. */
+        const uint32_t epoch = BtLink::ConnectionEpoch();
+        if (epoch != link_epoch) {
+            start_sent = false;
+            link_epoch = epoch;
+        }
+        if (!start_sent || s_pcm_restart) {
+            send_start();
+        }
+
+        bool have_frame = false;
+        bool fifo_ok = false;
+        int64_t last_push_us = 0;
+        if (s_pcm_mutex != nullptr &&
+            xSemaphoreTake(s_pcm_mutex, pdMS_TO_TICKS(50)) == pdTRUE) {
+            last_push_us = s_pcm_last_push_us;
+            fifo_ok = true;
+            if (s_pcm_fifo.len >= kOpusFramePcmBytes) {
+                s_pcm_fifo.Pop(reinterpret_cast<uint8_t*>(frame),
+                               kOpusFramePcmBytes);
+                have_frame = true;
+            }
+            xSemaphoreGive(s_pcm_mutex);
+        }
+
+        if (!have_frame) {
+            /* Chi ket thuc khi DA doc duoc timestamp duoi mutex: truoc day
+             * mutex timeout de last_push_us=0 -> "idle tu luc boot" ->
+             * stream chet oan giua bai. Timeout thi coi nhu chua biet,
+             * thu lai vong sau. */
+            if (fifo_ok && last_push_us > 0 &&
+                esp_timer_get_time() - last_push_us >
+                    static_cast<int64_t>(kPcmIdleStopMs) * 1000) {
+                break;   /* het nhac */
+            }
+            vTaskDelay(pdMS_TO_TICKS(5));
+            next_wake = xTaskGetTickCount();
+            continue;
+        }
+
+        const int enc_len = opus_encode(opus_enc, frame, kOpusFrameSamples,
+                                        out, kOpusOutBytes);
+        if (enc_len > 0 && start_sent && BtLink::WroomTcpConnected()) {
+            if (BtLink::SendPcmPacket(BT_LINK_MSG_OPUS_DATA, out,
+                                      static_cast<size_t>(enc_len))) {
+                ++packets;
+            }
+        }
+        vTaskDelayUntil(&next_wake, kFrameTicks);
+        if (xTaskGetTickCount() - next_wake > kMaxPacingLagTicks) {
+            next_wake = xTaskGetTickCount();
+        }
+    }
+
+    if (!s_voice_active) {
+        BtLink::SendPcmPacket(BT_LINK_MSG_OPUS_END, nullptr, 0);
+    }
+    /* Bo du lieu con lai: lan stream sau khong phat lai doan cu. */
+    if (s_pcm_mutex != nullptr &&
+        xSemaphoreTake(s_pcm_mutex, pdMS_TO_TICKS(100)) == pdTRUE) {
+        s_pcm_fifo.head = 0;
+        s_pcm_fifo.len = 0;
+        xSemaphoreGive(s_pcm_mutex);
+    }
+    ESP_LOGI(TAG, "PCM -> WROOM xong: %llu goi", packets);
+    heap_caps_free(out);
+    heap_caps_free(frame);
+    opus_encoder_destroy(opus_enc);
+}
+
 void MicStreamTask(void*) {
-    RunMicStream();
+    if (s_pcm_source) {
+        RunPcmStream();
+    } else {
+        RunMicStream();
+    }
     s_active = false;
     s_task = nullptr;
     vTaskDelete(nullptr);
@@ -699,13 +888,15 @@ static bool LaunchStreamTask() {
     if (created != pdPASS) {
         s_active = false;
         s_task = nullptr;
+        s_pcm_launching = false;
         ESP_LOGE(TAG, "Khong tao duoc mic stream task (heap int=%u max=%u)",
                  static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL)),
                  static_cast<unsigned>(heap_caps_get_largest_free_block(
                      MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT)));
-        UartConsole::Notify("[PCM] Khong du RAM tao task stream.");
+        web_console::Notify("[PCM] Khong du RAM tao task stream.");
         return false;
     }
+    s_pcm_launching = false;
     return true;
 }
 
@@ -716,10 +907,142 @@ bool S3PcmStreamer::StartMic() {
     AudioCodec* codec = Board::GetInstance().GetAudioCodec();
     if (codec == nullptr ||
         codec->GetAudioInputType() != AudioInputType::kInmp441) {
-        UartConsole::Notify("[PCM] Mic test can input_type=mic (go: input_type mic).");
+        web_console::Notify("[PCM] Mic test can input_type=mic (doi trong Cai dat > Duong audio tren web).");
         return false;
     }
+    /* Mic uu tien: bo du lieu nhac con trong FIFO, task se doc I2S. */
+    FlushPcm();
+    s_pcm_source = false;
     return LaunchStreamTask();
+}
+
+bool S3PcmStreamer::PushPcm(const int16_t* data, int samples,
+                            int sample_rate) {
+    if (data == nullptr || samples <= 0 || s_drop_opus_data) {
+        return false;
+    }
+    /* Voice AI dang forward Opus truc tiep: khong tron PCM vao. */
+    if (s_voice_active) {
+        return false;
+    }
+    if (s_pcm_mutex == nullptr) {
+        s_pcm_mutex = xSemaphoreCreateMutex();
+        if (s_pcm_mutex == nullptr) {
+            return false;
+        }
+    }
+    if (xSemaphoreTake(s_pcm_mutex, pdMS_TO_TICKS(50)) != pdTRUE) {
+        return false;
+    }
+    /* Mic test dang chay: khong tron hai nguon vao cung stream. */
+    if (s_active && !s_pcm_source) {
+        xSemaphoreGive(s_pcm_mutex);
+        return false;
+    }
+    if (s_pcm_fifo.buf == nullptr && !s_pcm_fifo.Init(kPcmFifoBytes)) {
+        xSemaphoreGive(s_pcm_mutex);
+        ESP_LOGW(TAG, "Khong du RAM cho FIFO PCM nhac");
+        return false;
+    }
+
+    /* Resample ve 24 kHz mono (Opus chi nhan 8/12/16/24/48 kHz). */
+    const int16_t* src = data;
+    int n = samples;
+    if (sample_rate > 0 && sample_rate != kOutRate) {
+        if (s_pcm_resampler_rate != sample_rate) {
+            s_pcm_resampler.Configure(sample_rate, kOutRate);
+            s_pcm_resampler_rate =
+                (s_pcm_resampler.input_sample_rate() == sample_rate)
+                    ? sample_rate : -1;   /* -1: khong resample duoc */
+            if (s_pcm_resampler_rate < 0) {
+                ESP_LOGW(TAG, "Khong cau hinh duoc resampler %d -> %d; "
+                              "coi PCM la %d Hz", sample_rate, kOutRate, kOutRate);
+            }
+        }
+        if (s_pcm_resampler_rate == sample_rate) {
+            const int out_n = s_pcm_resampler.GetOutputSamples(n);
+            if (out_n > 0) {
+                if (static_cast<size_t>(out_n) > s_pcm_rs_cap) {
+                    heap_caps_free(s_pcm_rs_buf);
+                    s_pcm_rs_buf = static_cast<int16_t*>(
+                        heap_caps_malloc(static_cast<size_t>(out_n) * sizeof(int16_t),
+                                         MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+                    s_pcm_rs_cap = s_pcm_rs_buf != nullptr
+                                       ? static_cast<size_t>(out_n) : 0;
+                }
+                if (s_pcm_rs_buf != nullptr) {
+                    s_pcm_resampler.Process(data, n, s_pcm_rs_buf);
+                    src = s_pcm_rs_buf;
+                    n = out_n;
+                }
+            }
+        }
+    }
+
+    /* Backpressure: day la "dong ghi I2S" cua duong WROOM. Neu FIFO day,
+     * cho encoder hut bot (toi da kPcmMaxPushWaitMs) de audio player khong
+     * chay nhanh hon thoi gian thuc; het han thi bo bot frame. */
+    const size_t bytes = static_cast<size_t>(n) * sizeof(int16_t);
+    int waited_ms = 0;
+    while (s_pcm_fifo.Free() < bytes && s_active && !s_stop_requested &&
+           waited_ms < kPcmMaxPushWaitMs) {
+        xSemaphoreGive(s_pcm_mutex);
+        vTaskDelay(pdMS_TO_TICKS(5));
+        waited_ms += 5;
+        if (xSemaphoreTake(s_pcm_mutex, pdMS_TO_TICKS(100)) != pdTRUE) {
+            return false;
+        }
+        if (s_voice_active) {
+            xSemaphoreGive(s_pcm_mutex);
+            return false;
+        }
+    }
+    const size_t pushed = s_pcm_fifo.Push(
+        reinterpret_cast<const uint8_t*>(src), bytes);
+    s_pcm_last_push_us = esp_timer_get_time();
+    if (pushed < bytes) {
+        static int s_pcm_drops = 0;
+        if ((++s_pcm_drops % 200) == 1) {
+            ESP_LOGW(TAG, "FIFO nhac day: drop %u byte (lan %d)",
+                     static_cast<unsigned>(bytes - pushed), s_pcm_drops);
+        }
+    }
+
+    /* Chua co task va khong trong thoi gian backoff -> khoi dong. */
+    bool launch = false;
+    if (!s_active && s_task == nullptr && !s_pcm_launching &&
+        esp_timer_get_time() >= s_pcm_launch_block_us) {
+        s_pcm_launching = true;
+        s_pcm_source = true;
+        s_pcm_restart = true;
+        launch = true;
+    }
+    xSemaphoreGive(s_pcm_mutex);
+    if (launch && !LaunchStreamTask()) {
+        s_pcm_launch_block_us = esp_timer_get_time() + kPcmLaunchRetryUs;
+    }
+    return pushed == bytes;
+}
+
+void S3PcmStreamer::FlushPcm() {
+    if (s_pcm_mutex == nullptr) {
+        return;
+    }
+    if (xSemaphoreTake(s_pcm_mutex, pdMS_TO_TICKS(50)) == pdTRUE) {
+        if (s_pcm_fifo.buf != nullptr) {
+            s_pcm_fifo.head = 0;
+            s_pcm_fifo.len = 0;
+        }
+        s_pcm_restart = true;
+        /* Dat lai moc idle: neu khong, task vua duoc re-arm sau voice/TTS
+         * se thay timestamp cu (tu truoc khi flush) va tu ket thuc ngay. */
+        s_pcm_last_push_us = esp_timer_get_time();
+        xSemaphoreGive(s_pcm_mutex);
+    }
+}
+
+void S3PcmStreamer::SetVoiceActive(bool active) {
+    s_voice_active = active;
 }
 
 void S3PcmStreamer::Stop() {

@@ -8,9 +8,7 @@
 
 namespace {
 
-/* Escape a user supplied string so it can be embedded in a JSON string.
- * Text queries come straight from the UART console, so quotes/backslashes
- * would otherwise break the message. */
+/* Escape a user supplied string so it can be embedded in a JSON string. */
 std::string JsonEscape(const std::string& input) {
     std::string out;
     out.reserve(input.size() + 8);
@@ -86,6 +84,13 @@ void Protocol::SendWakeWordDetected(const std::string& wake_word) {
                       + "\",\"type\":\"listen\",\"state\":\"detect\",\"text\":\""
                       + JsonEscape(wake_word) + "\"}";
     SendText(json);
+}
+
+bool Protocol::SendTextQuery(const std::string& text) {
+    std::string json = "{\"session_id\":\"" + JsonEscape(session_id_)
+                      + "\",\"type\":\"listen\",\"state\":\"detect\",\"mode\":\"manual\",\"text\":\""
+                      + JsonEscape(text) + "\"}";
+    return SendText(json);
 }
 
 void Protocol::SendStartListening(ListeningMode mode) {

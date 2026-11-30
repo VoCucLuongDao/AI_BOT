@@ -1,13 +1,36 @@
 #pragma once
 
-/* Stream mic INMP441 tren S3 -> PCM 24 kHz mono -> Opus encode ->
- * gui TCP sang ESP32-WROOM -> decode -> phat ra loa Bluetooth (A2DP).
- * MP3 local da bo: nguon duy nhat la mic test / voice AI. */
+#include <stdint.h>
+
+/* Stream PCM tu S3 -> Opus 24 kHz mono -> TCP/UDP sang ESP32-WROOM ->
+ * decode -> phat ra loa Bluetooth (A2DP).
+ *
+ * Hai nguon dung chung MOT encoder/task de tiet kiem CPU + RAM:
+ *  - Mic INMP441 (StartMic): test mic, doc truc tiep tu codec.
+ *  - PCM tu AudioCodec::Write (PushPcm): nhac/radio/am thanh noi bo.
+ * Voice AI di duong khac (ForwardCompressedPacket: forward nguyen goi Opus
+ * tu server, khong encode lai). */
 class S3PcmStreamer {
 public:
     /* Mode test mic: doc INMP441 (input_type=mic) -> Opus -> WROOM -> BT.
      * Stream chay toi khi Stop(); can input_type=mic tren codec. */
     static bool StartMic();
+
+    /* Nguon PCM thu 2 (music/radio): resample ve 24 kHz mono, encode Opus
+     * va gui sang WROOM. Block ~ theo nhip encoder khi FIFO day de tao
+     * backpressure cho audio player; tu khoi dong task neu chua chay va tu
+     * gui OPUS_END sau ~2000 ms khong con du lieu (tranh cat vun giua cac
+     * doan nhac/radio lien tiep). */
+    static bool PushPcm(const int16_t* data, int samples, int sample_rate);
+
+    /* Xa FIFO nhac + yeu cau gui lai OPUS_START (dung khi voice AI chiem
+     * stream). Khong dung task, chi reset du lieu. */
+    static void FlushPcm();
+
+    /* Voice AI dang forward Opus truc tiep: sink PCM phai im (khong chen
+     * frame, khong gui START/END) de khong pha stream cua voice. */
+    static void SetVoiceActive(bool active);
+
     static void Stop();
     static void SetPaused(bool paused);
     static bool IsActive();

@@ -7,11 +7,9 @@
 /* ================================================================== */
 
 /* --- Wi-Fi: S3 vua la STA ( toi router -> AI server ) vua la AP --- */
-/* SoftAP phat ra de WROOM ket noi lai (duong dieu khien + Opus). */
-#define AI_BOT_AP_SSID       "AI_BOT"        /* AP_NAME  */
-#define AI_BOT_AP_PASSWORD   "123456789"     /* AP_PASSWORD */
-#define BT_LINK_TCP_PORT     3333            /* TCP control + Opus stream */
-#define BT_LINK_AP_IP        "192.168.4.1"   /* IP cua chinh S3 tren AP */
+/* SoftAP phat ra de WROOM ket noi lai (duong dieu khien + Opus).
+ * SSID/password/IP/port nam trong shared/bt_link_protocol.h (canonical,
+ * generate ra src/link/bt_link_protocol.h) - KHONG khai bao lai o day. */
 
-/* Console UART1 pin/baud khai bao trong uart_console.h (CONSOLE_UART_*).
- * WROOM dung UART1 GPIO16 RX / GPIO17 TX @115200 = COM3 tren PC. */
+/* Web console: httpd :80 tren SoftAP AI_BOT (192.168.4.1) — thay UART
+ * console cu. WROOM van dung UART1 GPIO16 RX / GPIO17 TX @115200 = COM3. */

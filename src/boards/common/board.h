@@ -9,15 +9,12 @@
 #include <network_interface.h>
 
 #include "led/led.h"
-#include "backlight.h"
 #include "camera.h"
 #include "assets.h"
 
 void* create_board();
 class AudioCodec;
 class Display;
-class LcdTouch;
-class SdCard;
 class Board {
 private:
     Board(const Board&) = delete; // Disable copy constructor
@@ -38,14 +35,11 @@ public:
     virtual ~Board();// = default;
     virtual std::string GetBoardType() = 0;
     virtual std::string GetUuid() { return uuid_; }
-    virtual Backlight* GetBacklight() { return nullptr; }
     virtual Led* GetLed();
     virtual AudioCodec* GetAudioCodec() = 0;
     virtual bool GetTemperature(float& esp32temp);
     virtual Display* GetDisplay();
-    virtual LcdTouch* GetTouch() { return nullptr; }
     virtual Camera* GetCamera();
-    virtual SdCard* GetSdCard();
     virtual NetworkInterface* GetNetwork() = 0;
     virtual void StartNetwork() = 0;
     virtual const char* GetNetworkStateIcon() = 0;

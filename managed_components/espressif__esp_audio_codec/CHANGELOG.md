@@ -1,5 +1,88 @@
 # Changelog
 
+## v2.6.2
+
+### Break Change
+
+- Added CMake check to require `ESP32-P4` chip version >= 3.0 (fails at build time with guidance to use chip version >= 3.0 or audio codec version < v2.6)
+- Changed `ESP_AUDIO_CODEC_S31_USE_ASM` default to `n` so PIE assembly optimization is disabled by default on `ESP32-S31` (algorithm performance is lower without ASM, but tasks are no longer automatically moved to core 1)
+
+### Bug Fixes
+
+- Fixed `AAC` LC mono decoder out-of-bounds write when packing interleaved mono output samples
+
+## v2.6.1
+
+### Features
+
+- Added two library variants for `ESP32-S31`: one with PIE assembly optimization and one without
+- Added menuconfig option `ESP_AUDIO_CODEC_S31_USE_ASM` to select whether to use assembly optimized library on `ESP32-S31`
+
+## v2.6.0
+
+### Break change
+
+- Requires `ESP32-P4` chip version >= 3.0 for assembly optimization support
+
+### Features
+
+- Added assembly optimization for `AAC` encoder and decoder on `ESP32-P4` and `ESP32-S31`
+- Added assembly optimization for `Opus` encoder and decoder on `ESP32-P4` and `ESP32-S31`
+- Added assembly optimization for `LC3` encoder and decoder on `ESP32-P4` and `ESP32-S31`
+
+### Bug Fixes
+
+- Fixed several `LC3` codec bugs to pass LC3 encode/decode consistency tests
+
+## v2.5.0
+
+### Features
+
+- Added OGG container support for simple decoder
+- Added G722 encoder and decoder support
+- Added helper API `esp_audio_simple_dec_get_name` for simple decoder
+- Supported build for IDFv6.0
+
+### Bug Fixes
+
+- Improved SBC bitpool calculation accuracy when setting bitrate
+
+## v2.4.1
+
+### Features
+
+- Added audio decoder default configuration
+
+### Bug Fixes
+
+- Fixed decoder reset API abnormal for codecs
+- Fixed padding size in `frame_info` of es parser is not clear
+- Fixed `AMR-NB` and `AMR-WB` reset forget to clear some AMR header flags
+- Fixed `FLAC` not reset `info_set` flag which will cause audio information not update
+- Fixed Encoder reset not clear `sample_num`
+- Fixed can not skip decode error frame
+- Fixed dead loop of ts parser when file corrupt in middle
+- Added parse of mp3 padding data size in `Info` tag
+
+## v2.4.0
+
+### Features
+
+- Added support for `AAC` decoder to decode spliced audio streams
+- Added support for `FLAC` decoder to decode 32-bit audio streams
+- Added extensible format parsing support in `WAV` parser
+- Added `esp_xxx_enc_reset`, `esp_xxx_dec_reset` and `esp_audio_simple_dec_reset` APIs to reset decoders or encoders to initialized state
+- Added `Vorbis` decoder to the simple decoder module
+- Added `ESP_OPUS_BITRATE_AUTO` in `OPUS` encoder
+- Added test code for customized simple decoder cases
+
+### Bug Fixes
+
+- Enhanced `MP3` and `AAC` parsers to inspect additional frames for more reliable frame validation
+- Fixed `FLAC` parser error in getting valid frame size
+- Fixed decoder error toleranced frame count not taking effect in `simple_decoder`
+- Fixed `SBC` decoder reporting an incorrect frame size when returning `ESP_AUDIO_ERR_BUFF_NOT_ENOUGH`
+
 ## v2.3.0
 
 ### Features

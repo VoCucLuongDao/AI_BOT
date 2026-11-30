@@ -1,0 +1,1331 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>AI_BOT — Cai dat & Chat</title>
+<style>
+:root{--bg:#0f1420;--card:#1a2233;--fg:#e6e9f0;--dim:#8b93a7;--acc:#4f8cff;--ok:#3fb96b;--warn:#e0a800;--err:#e05c5c}
+*{box-sizing:border-box;margin:0}
+/* Dashboard lap day man hinh (khong keo dai trang):
+ *  - body = flex column cao dung 100% chieu cao viewport (overflow:hidden)
+ *    -> trang KHONG bao gio dai ra; panel TRANG THAI luon o day man hinh.
+ *  - Noi dung cao hon cho con lai (cua so thap, zoom lon) thi COT PHAI tu
+ *    cuon (overflow-y:auto) - cuon trong panel, khong cuon ca trang.
+ *  - noi dung toi da 1600px, canh giua -> man hinh sieu rong khong bi keo mo. */
+html,body{height:100%}
+body{background:var(--bg);color:var(--fg);font:14px/1.45 system-ui,sans-serif;
+  padding:10px 16px 12px;margin:0 auto;width:100%;max-width:1600px;
+  display:flex;flex-direction:column;height:100%;overflow:hidden}
+/* Hai cot bang nhau: 1fr 1fr (khong dung % cung, khong co breakpoint
+ * trung gian) -> ty le panel duoc giu nguyen khi zoom / doi kich thuoc
+ * cua so. minmax(0,..) de noi dung dai khong keo lech cot. */
+.main-grid{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);
+  grid-template-rows:minmax(0,1fr);
+  gap:8px;align-items:stretch;flex:1 1 auto;min-height:0;overflow:hidden}
+/* Chi xuong 1 cot khi man hinh that su hep (dien thoai), khong phai khi
+ * zoom trinh duyet o desktop (zoom lam viewport CSS hep lai).
+ * Xep doc: trang cao theo noi dung, card chat tu dat min-height (neu khong
+ * #chat flex:1 se co ve 0 va mat phan tin nhan). */
+@media(max-width:600px){
+  html,body{height:auto}
+  body{display:block;padding:12px;max-width:none;height:auto;overflow:visible}
+  .main-grid{display:block;min-height:0;overflow:visible}
+  .chat-card{height:65vh;min-height:320px;max-height:560px;margin-bottom:8px}
+  .right-col{display:block;overflow:visible}
+  #chat{min-height:0;flex:1 1 0;overscroll-behavior-y:contain;
+    -webkit-overflow-scrolling:touch;touch-action:pan-y}
+}
+h1{font-size:18px;margin-bottom:4px}
+.sub{color:var(--dim);font-size:12px;margin-bottom:10px}
+.card{background:var(--card);border-radius:10px;padding:12px;margin-bottom:8px;overflow:hidden}
+/* Trong grid, khoang cach da do gap dam nhien -> bo margin de khong cong don.
+ * Chi ap dung o che do 2 cot; man hinh doc van dung margin cua .card. */
+@media(min-width:601px){
+  .main-grid .card,.right-col .card{margin-bottom:0}
+}
+.card h2{font-size:14px;color:var(--acc);margin-bottom:8px}
+.row{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
+#mic-actions{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px}
+#mic-actions button{width:100%;min-height:34px}
+/* INPUT/OUTPUT cao dung theo noi dung (khong keo dan cho rong); card CAI DAT
+ * nhan phan chieu cao con lai, toi thieu 200px de van bam duoc.
+ * Cot phai tu cuon khi tong chieu cao vuot cho con lai -> khong cat noi dung
+ * (canvas waveform, danh sach WiFi/BLE) ma trang van vua man hinh. */
+.right-col{display:grid;grid-template-rows:max-content max-content minmax(200px,1fr);
+  gap:8px;min-height:0;overflow-y:auto;overflow-x:hidden;overscroll-behavior:contain}
+.right-col>*{overflow:hidden;display:flex;flex-direction:column}
+button{background:#26314a;color:var(--fg);border:1px solid #34405e;border-radius:8px;padding:7px 12px;cursor:pointer;font-size:13px}
+button:hover{background:#2f3d5c}
+button.primary{background:var(--acc);border-color:var(--acc);color:#fff}
+button.danger{border-color:var(--err);color:var(--err)}
+button:disabled{opacity:.45;cursor:default}
+input,select{background:#0d1220;color:var(--fg);border:1px solid #34405e;border-radius:8px;padding:7px 10px;font-size:13px}
+input[type=range]{padding:0;accent-color:var(--acc)}
+.badge{display:inline-block;padding:2px 10px;border-radius:99px;font-size:12px;background:#26314a}
+.badge.on{background:#14301f;color:var(--ok)}
+.badge.off{background:#301414;color:var(--err)}
+.badge.mid{background:#332a10;color:var(--warn)}
+.kv{color:var(--dim);font-size:12px}
+.kv b{color:var(--fg);font-weight:600}
+.note{color:var(--warn);font-size:12px;margin-top:6px}
+.panel{display:none;overflow-y:auto;min-height:0;flex:1}
+.panel.on{display:flex;flex-direction:column}
+.net-list{max-height:200px;overflow-y:auto;margin-top:8px;border:1px solid #26314a;border-radius:8px;padding:0 6px;background:#0d1220}
+.net-list:empty{display:none}
+.net-item{display:flex;align-items:center;gap:8px;height:36px;border-bottom:1px solid #1e273b;cursor:pointer}
+.net-item:last-child{border-bottom:none}
+.net-item:hover{background:#162035}
+.net-item .nm{flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:13px}
+.net-item .st{font-size:11px;color:var(--dim)}
+.net-item.connected .nm{color:var(--ok);font-weight:600}
+.net-item button{padding:3px 8px;font-size:12px;height:24px;line-height:1}
+.net-item button.xbtn{background:#26314a;color:var(--err);border-color:var(--err);padding:3px 7px}
+.wifi-panel{display:none;margin-top:8px;padding:8px;background:#141f32;border-radius:8px;border:1px solid #26314a}
+.wifi-panel.on{display:block}
+/* min-height (khong phai 0): khi man hinh doc, cot trai khong con duoc cot
+ * phai keo cao nua -> neu de 0 thi #chat (flex:1) co lai va mat phan chat.
+ * Desktop de 120px de con fit ca man hinh thap (1366x768). */
+#chat{flex:1 1 0;min-height:0;max-height:100%;overflow-y:auto;overscroll-behavior-y:contain;background:#0d1220;border-radius:8px;padding:8px;font-size:13px}
+.chat-card{display:flex;flex-direction:column;height:100%;min-height:0;margin-bottom:0}
+.chat-col{min-height:0;overflow:hidden}
+body>.card{flex:0 0 auto}
+.chat-header{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:8px}
+.chat-header h2{margin-bottom:0}
+.chat-header button{flex-shrink:0;padding:5px 10px}
+.msg{margin:3px 0;padding:4px 8px;border-radius:6px;white-space:pre-wrap;word-break:break-word}
+.msg.sys{color:var(--dim)}
+.msg.user{background:#14304d;margin-left:15%}
+.msg.ai{background:#14301f;margin-right:15%}
+.msg.wroom{color:#9db8ff;border-left:2px solid var(--acc);padding-left:6px}
+.msg .who{font-size:10px;color:var(--dim);display:block}
+#chatin{display:flex;gap:8px;margin-top:8px}
+#chatin input{flex:1}
+.status-grid{display:grid;grid-template-columns:repeat(3,1fr);gap:12px;align-items:stretch}
+.status-col{display:grid;gap:6px;min-width:0}
+.status-item{display:flex;justify-content:space-between;align-items:center;gap:6px;font-size:13px}
+.status-item .badge{flex-shrink:0}
+.status-links{display:grid;gap:3px;margin-top:4px;min-width:0}
+.status-links .kv{white-space:nowrap;overflow:visible}
+.status-links a{color:var(--acc);text-decoration:none}
+.status-links a:hover{text-decoration:underline}
+#output-type-select{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:8px;margin-bottom:8px}
+#output-type-select button{width:100%;min-width:0}
+.output-type-btn{background:#26314a;border:1px solid #34405e}
+.output-type-btn.active{background:var(--acc);border-color:var(--acc);color:#fff}
+#audio-viz{background:#0d1220;border-radius:8px;padding:8px;margin-top:8px;min-height:120px;flex:1;min-height:0;overflow:hidden}
+#audio-viz canvas{width:100%;height:100px;background:#000;border-radius:4px}
+#quick-actions{display:flex;gap:8px;margin-top:8px;flex-wrap:wrap}
+#quick-actions button{flex:1;min-width:80px}
+/* Thanh cuon toi (dark) cho de nhin, giong cac dashboard hien dai. */
+html{scrollbar-color:#3a4763 #0f1420;scrollbar-width:thin}
+::-webkit-scrollbar{width:10px;height:10px}
+::-webkit-scrollbar-track{background:#0f1420}
+::-webkit-scrollbar-thumb{background:#3a4763;border-radius:6px}
+::-webkit-scrollbar-thumb:hover{background:#4a5878}
+/* --- Cua so thap (1366x768, zoom lon) -----------------------------------
+ * Thu gon khoang dem + waveform de ca trang van vua man hinh ma khong phai
+ * ep nho noi dung. Dat CUOI file de de len cac rule phia tren
+ * (vd. #audio-viz canvas{height:100px}). */
+@media(max-height:820px){
+  body{padding:8px 14px 10px}
+  h1{margin-bottom:2px}
+  .sub{margin-bottom:6px}
+  .card{padding:9px}
+  .card h2{margin-bottom:6px}
+  .status-grid{gap:8px 12px}
+  #audio-viz{min-height:0}
+  #audio-viz canvas{height:64px}
+}
+/* Cua so cuc thap (khong the nhet du moi thu): de TRANG cuon nhu binh thuong
+ * thay vi cat mat o nhap chat / panel. */
+@media(max-height:520px) and (min-width:601px){
+  body{height:auto;min-height:100%;overflow:auto}
+  .main-grid{flex:1 0 auto}
+  .right-col{overflow:visible}
+  .chat-col>.card{height:auto}
+  #chat{min-height:200px}
+}
+</style>
+</head>
+<body>
+<h1>AI_BOT <span class="sub" id="ver"></span></h1>
+<div class="sub" id="devinfo"></div>
+
+<div class="main-grid">
+<!-- LEFT COLUMN: Chat -->
+<div class="chat-col">
+<div class="card chat-card">
+  <div class="chat-header">
+    <h2>Chat voi AI <span class="note" id="chat-note"></span></h2>
+    <button id="btn-clear-chat" type="button" title="Xóa các tin nhắn đang hiển thị">Xóa chat</button>
+  </div>
+  <div id="chat"></div>
+  <div id="chatin">
+    <input id="chat-text" placeholder="Nhap cau hoi..." maxlength="480">
+    <button class="primary" id="btn-send-chat">Gui</button>
+  </div>
+</div>
+</div>
+
+<!-- RIGHT COLUMN: Input + Output + Settings -->
+<div class="right-col">
+<!-- INPUT PANEL -->
+<div class="card">
+  <h2>INPUT</h2>
+  <div class="row" id="mic-actions">
+    <button class="primary" id="btn-mic-toggle">Bat mic</button>
+    <button id="btn-mic-test">Test mic</button>
+    <span class="kv" id="mic-note">Mic dang tat</span>
+  </div>
+  <div id="audio-viz">
+    <canvas id="waveform"></canvas>
+  </div>
+</div>
+
+<!-- OUTPUT PANEL -->
+<div class="card">
+  <h2>OUTPUT</h2>
+  <div id="output-type-select">
+    <button class="output-type-btn active" data-type="ble">🎧 BLE Device</button>
+    <button class="output-type-btn" data-type="spk">🔊 Loa</button>
+    <button class="output-type-btn" data-type="none">🔇 Mute</button>
+    <button class="primary" id="btn-w-test" data-wcmd="test-mp3" disabled>Test Device</button>
+  </div>
+  <div id="output-ble-panel" class="panel on">
+    <div class="net-list" id="ble-output-list"></div>
+  </div>
+  <div id="output-spk-panel" class="panel">
+    <div class="kv">Output: MAX98357 I2S speaker</div>
+  </div>
+  <div id="output-none-panel" class="panel">
+    <div class="kv">AI vẫn trả lời bằng chữ; âm thanh bị tắt. Test mic chỉ hiển thị dạng sóng.</div>
+  </div>
+  <div id="wroom-controls" style="margin-top:8px">
+    <div class="kv" id="wroom-note" style="color:var(--warn)"></div>
+    <div class="row" style="margin-top:8px">
+      <label class="kv" for="w-vol">Volume</label>
+      <input id="w-vol" type="range" min="0" max="100" value="50" disabled style="flex:1;min-width:100px;max-width:220px">
+      <span class="kv" id="w-vol-lbl">50</span>
+    </div>
+  </div>
+</div>
+
+<!-- SETTINGS PANEL -->
+<div class="card">
+  <h2>CAI DAT HE THONG</h2>
+  <select id="set-nav" style="width:100%;margin-bottom:8px">
+    <option value="wifi">WiFi (STA)</option>
+    <option value="ble">BLE — loa Bluetooth</option>
+    <option value="sys">He thong</option>
+  </select>
+
+  <!-- WIFI PANEL -->
+  <div class="panel" id="p-wifi">
+    <div class="row">
+      <button id="btn-wifi-scan">Quet WiFi</button>
+      <button id="btn-wifi-back" style="display:none">WiFi da luu</button>
+    </div>
+    <div class="net-list" id="wifi-scan-result"></div>
+    <div class="net-list" id="wifi-saved-list"></div>
+    <div id="wifi-detail" class="wifi-panel">
+      <div class="kv" id="wifi-detail-info"></div>
+      <input id="wifi-pass" placeholder="Password (AP mo de trong)" type="password" style="width:100%;margin-top:6px">
+      <div class="row" style="margin-top:6px">
+        <button class="primary" id="btn-wifi-connect-save">Ket noi &amp; Luu</button>
+        <button id="btn-wifi-cancel">Huy</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- BLE PANEL -->
+  <div class="panel" id="p-ble">
+    <div class="row">
+      <span>A2DP: <span class="badge" id="ble-a2dp">-</span></span>
+      <span>WROOM TCP: <span class="badge" id="ble-tcp">-</span></span>
+      <span class="kv" id="ble-pending"></span>
+    </div>
+    <div class="row" style="margin-top:8px">
+      <button id="btn-ble-scan">Quet BT</button>
+      <button id="btn-ble-back" style="display:none">BLE da luu</button>
+      <span class="kv" id="ble-scan-status" role="status"></span>
+    </div>
+    <div class="net-list" id="ble-saved-list"></div>
+    <div class="net-list" id="ble-scan-result"></div>
+  </div>
+
+  <!-- SYS PANEL -->
+  <div class="panel" id="p-sys">
+    <div class="row">
+      <button class="danger" id="btn-reboot">Khoi dong lai (Reboot)</button>
+      <button class="danger" id="btn-wifi-clear">Xoa tat ca WiFi</button>
+      <button class="danger" id="btn-ble-clear">Xoa tat ca BLE</button>
+    </div>
+  </div>
+</div>
+</div>
+</div>
+
+<!-- STATUS PANEL (3 COLUMNS) -->
+<div class="card">
+  <h2>TRANG THAI</h2>
+  <div class="status-grid">
+    <div class="status-col">
+      <div class="kv">KET NOI</div>
+      <div class="status-item"><span>Tren WiFi</span><span class="badge" id="b-wifi">-</span></div>
+      <div class="status-item"><span>Ten AP</span><span class="badge" id="b-ap">-</span></div>
+      <div class="status-item"><span>BLE TCP</span><span class="badge" id="b-tcp">-</span></div>
+    </div>
+    <div class="status-col">
+      <div class="kv">THIET BI</div>
+      <div class="status-item"><span>Loa</span><span class="badge" id="b-spk">-</span></div>
+      <div class="status-item"><span>Mic</span><span class="badge" id="b-mic">-</span></div>
+      <div class="status-item"><span>AI server</span><span class="badge" id="b-ai">-</span></div>
+    </div>
+    <div class="status-col">
+      <div class="kv">NETWORK</div>
+      <div class="status-links">
+        <div class="kv" id="sta-info">STA IP: <b>-</b></div>
+        <div class="kv" id="rssi-info">RSSI: <b>- dBm</b></div>
+        <div class="kv" id="ap-info">AP IP: <b>-</b></div>
+        <div class="kv" id="mdns-info">mDNS: <b>-</b></div>
+      </div>
+    </div>
+  </div>
+</div>
+
+<script>
+const $ = id => document.getElementById(id);
+let lastState = null;
+let scanAps = [];
+let scanBleDevs = [];
+let selectedSsid = '';
+let wifiView = 'saved';
+let bleView = 'saved';
+let activeBleName = '';
+let bleScanTimer = null;
+let wroomMp3TestActive = false;
+let wroomMp3TestTimer = null;
+let wroomDisconnectPending = false;
+const seenLines = new Set();
+let lastWifiSig = '';
+let lastBleSig = '';
+let ignoreChatUntilFirstState = false;
+let vizCanvas = null;
+let vizCtx = null;
+let micSamples = [];
+let micSignalRequestPending = false;
+let vizData = [];
+
+async function api(url, method = 'GET', body = null) {
+  const opts = { method, headers: {} };
+  if (body !== null) {
+    opts.headers['Content-Type'] = 'application/json';
+    opts.body = JSON.stringify(body);
+  }
+  try {
+    const r = await fetch(url, opts);
+    return await r.json();
+  } catch (e) {
+    return { ok: false, error: e.message || 'network error' };
+  }
+}
+
+function setBadge(id, text, cls) {
+  const el = $(id);
+  if (!el) return;
+  el.textContent = text;
+  el.className = 'badge' + (cls ? ' ' + cls : '');
+}
+
+/* ---------------- CHAT ---------------- */
+function appendLine(line) {
+  const key = chatLineKey(line);
+  if (seenLines.has(key)) return;
+  seenLines.add(key);
+
+  const box = $('chat');
+  const followLatest = box.scrollHeight - box.clientHeight - box.scrollTop < 48;
+  const div = document.createElement('div');
+  div.className = 'msg ' + (line.r || 'sys');
+  const who = document.createElement('span');
+  who.className = 'who';
+  who.textContent = (line.r || 'sys').toUpperCase();
+  div.appendChild(who);
+  div.appendChild(document.createTextNode(line.t));
+  box.appendChild(div);
+  if (followLatest) box.scrollTop = box.scrollHeight;
+
+  if (line.r === 'wroom') {
+    const text = (line.t || '').trim().toLowerCase();
+    if (text.startsWith('test mp3: dang bat dau')) {
+      setWroomMp3TestActive(true);
+    } else if (text.startsWith('test mp3: ket thuc')) {
+      setWroomMp3TestActive(false);
+    }
+    parseBleFromWroom(line.t);
+    handleBleScanReply(line.t);
+  }
+}
+
+function chatLineKey(line) {
+  return `${line.ts}|${line.r}|${line.t}`;
+}
+
+async function sendChat() {
+  const inp = $('chat-text');
+  const text = inp.value.trim();
+  if (!text) return;
+  const res = await api('/api/chat', 'POST', { text });
+  if (!res.ok) {
+    alert(res.error || 'Khong gui duoc');
+    return;
+  }
+  inp.value = '';
+}
+
+function clearChat() {
+  if (!lastState) ignoreChatUntilFirstState = true;
+  $('chat').replaceChildren();
+}
+
+/* ---------------- WROOM ---------------- */
+async function wcmd(cmd) {
+  if (!cmd || !cmd.trim()) return { ok: false, error: 'Lenh rong' };
+  const res = await api('/api/wroom', 'POST', { cmd: cmd.trim() });
+  if (!res.ok) alert(res.error || 'Loi gui lenh WROOM');
+  return res;
+}
+
+function setWroomMp3TestActive(active) {
+  if (wroomMp3TestTimer !== null) {
+    clearTimeout(wroomMp3TestTimer);
+    wroomMp3TestTimer = null;
+  }
+  wroomMp3TestActive = active;
+  const button = $('btn-w-test');
+  if (button) {
+    button.disabled = active || !(lastState && lastState.bt && lastState.bt.a2dp);
+    button.textContent = active ? 'Dang Test' : 'Test Device';
+  }
+  if (active) {
+    // Test device chiem toan bo duong thu vao/ra: tat ca che do mic.
+    if (lastState && lastState.mic && lastState.mic.test) {
+      setMicTest(false);
+    }
+    if (lastState && lastState.mic && lastState.mic.enabled) {
+      setMicEnabled(false);
+    }
+    $('mic-note').textContent = 'Test device dang chay: mic va test mic da tat';
+
+    wroomMp3TestTimer = setTimeout(() => {
+      setWroomMp3TestActive(false);
+      appendLine({
+        ts: Date.now(),
+        r: 'sys',
+        t: 'Test device: qua thoi gian cho phan hoi tu WROOM; nut da mo lai.'
+      });
+    }, 75000);
+  } else {
+    // Khi test device ket thuc, reset note
+    $('mic-note').textContent = lastState && lastState.mic && lastState.mic.enabled
+      ? 'Mic bat; text chat van hoat dong'
+      : 'Mic tat; text va AI audio van hoat dong';
+  }
+}
+
+/* ---------------- WIFI ---------------- */
+function openWifiDetail(ssid) {
+  selectedSsid = ssid;
+  $('wifi-detail-info').textContent = 'WiFi: ' + ssid;
+  $('wifi-pass').value = '';
+  $('wifi-detail').classList.add('on');
+  $('wifi-pass').focus();
+}
+
+function closeWifiDetail() {
+  $('wifi-detail').classList.remove('on');
+  $('wifi-pass').value = '';
+  selectedSsid = '';
+}
+
+function setWifiView(view) {
+  wifiView = view;
+  const back = $('btn-wifi-back');
+  if (back) back.style.display = (view === 'scan') ? '' : 'none';
+  if (view === 'saved') {
+    $('wifi-scan-result').innerHTML = '';
+    if (lastState && lastState.wifi) renderSavedWifi(lastState.wifi);
+  } else {
+    $('wifi-saved-list').innerHTML = '';
+    renderScanWifi();
+  }
+}
+
+function savedWifiSet() {
+  return new Set(((lastState && lastState.wifi && lastState.wifi.saved) || []));
+}
+
+async function waitForWifi(ssid, totalMs = 12000) {
+  const deadline = Date.now() + totalMs;
+  let reachable = false;
+  await new Promise(r => setTimeout(r, 2500));
+  for (;;) {
+    const st = await api('/api/state');
+    if (st && st.wifi) {
+      reachable = true;
+      if (st.wifi.connected && st.wifi.ssid === ssid) return { ok: true, reachable: true };
+    }
+    if (Date.now() >= deadline) break;
+    await new Promise(r => setTimeout(r, 1000));
+  }
+  return { ok: false, reachable };
+}
+
+function isNetError(msg) {
+  return !msg || /fetch|network|load failed|timed?\s?out|abort/i.test(msg);
+}
+
+function friendlyWifiError(err, ssid) {
+  if (isNetError(err)) {
+    return 'Khong ket noi duoc toi ' + ssid + ' - kiem tra lai mat khau';
+  }
+  return err;
+}
+
+async function connectSavedWifi(ssid, btn) {
+  const oldText = btn ? btn.textContent : '';
+  if (btn) { btn.disabled = true; btn.textContent = 'Dang ket noi...'; }
+  let ok = false;
+  let err = '';
+  try {
+    const res = await api('/api/wifi/try', 'POST', { ssid: ssid, use_saved: true, save: false });
+    err = res.error || '';
+    if (res.connected) {
+      ok = true;
+    } else if (isNetError(err)) {
+      const v = await waitForWifi(ssid);
+      ok = v.ok;
+      if (!ok && !v.reachable) {
+        err = 'Mat ket noi toi AI_BOT - mo lai http://192.168.4.1 de kiem tra';
+      }
+    }
+  } finally {
+    if (btn) { btn.disabled = false; btn.textContent = oldText; }
+  }
+  if (ok) {
+    closeWifiDetail();
+    refresh();
+    return;
+  }
+  alert(friendlyWifiError(err, ssid));
+  openWifiDetail(ssid);
+  refresh();
+}
+
+function renderScanWifi() {
+  if (wifiView !== 'scan') return;
+  const box = $('wifi-scan-result');
+  box.innerHTML = '';
+  if (!scanAps.length) return;
+  const curSsid = (lastState && lastState.wifi && lastState.wifi.connected) ? lastState.wifi.ssid : '';
+  const savedSet = savedWifiSet();
+
+  scanAps.forEach(ap => {
+    const row = document.createElement('div');
+    row.className = 'net-item';
+    const isConnected = (curSsid === ap.ssid);
+    if (isConnected) row.classList.add('connected');
+
+    const nm = document.createElement('span');
+    nm.className = 'nm';
+    nm.textContent = ap.ssid;
+
+    const st = document.createElement('span');
+    st.className = 'st';
+    st.textContent = ap.rssi + 'dBm';
+
+    const btn = document.createElement('button');
+    if (isConnected) {
+      btn.textContent = 'Disconnect';
+      btn.className = 'danger';
+      btn.addEventListener('click', e => { e.stopPropagation(); wifidisconnect(); });
+    } else {
+      btn.textContent = 'Connect';
+      btn.className = 'primary';
+      btn.addEventListener('click', e => {
+        e.stopPropagation();
+        if (savedSet.has(ap.ssid)) connectSavedWifi(ap.ssid, btn);
+        else openWifiDetail(ap.ssid);
+      });
+    }
+
+    row.addEventListener('click', () => {
+      if (isConnected) return;
+      if (savedSet.has(ap.ssid)) connectSavedWifi(ap.ssid, btn);
+      else openWifiDetail(ap.ssid);
+    });
+    row.append(nm, st, btn);
+    box.appendChild(row);
+  });
+}
+
+function renderSavedWifi(wifiState) {
+  if (wifiView !== 'saved') return;
+  const ws = $('wifi-saved-list');
+  const savedWifi = (wifiState && wifiState.saved) || [];
+  const curSsid = (wifiState && wifiState.connected) ? wifiState.ssid : '';
+
+  ws.innerHTML = '';
+  if (!savedWifi.length) return;
+
+  savedWifi.forEach(ssid => {
+    const row = document.createElement('div');
+    row.className = 'net-item';
+    const connected = (curSsid === ssid);
+    const available = scanAps.find(a => a.ssid === ssid);
+    if (connected) row.classList.add('connected');
+
+    const nm = document.createElement('span');
+    nm.className = 'nm';
+    nm.textContent = ssid;
+
+    const btn = document.createElement('button');
+    if (connected) {
+      btn.textContent = 'Disconnect';
+      btn.className = 'danger';
+      btn.addEventListener('click', () => wifidisconnect());
+    } else if (available) {
+      btn.textContent = 'Connect';
+      btn.className = 'primary';
+      btn.addEventListener('click', () => connectSavedWifi(ssid, btn));
+    } else {
+      btn.textContent = 'Connect';
+      btn.addEventListener('click', () => connectSavedWifi(ssid, btn));
+    }
+
+    const xb = document.createElement('button');
+    xb.className = 'xbtn';
+    xb.textContent = 'x';
+    xb.addEventListener('click', async () => {
+      if (confirm('Xoa ' + ssid + ' khoi danh sach?')) {
+        await api('/api/wifi/remove', 'POST', { ssid });
+        refresh();
+      }
+    });
+
+    row.append(nm, btn, xb);
+    ws.appendChild(row);
+  });
+}
+
+async function wifiscan() {
+  const btn = $('btn-wifi-scan');
+  btn.disabled = true;
+  btn.textContent = 'Dang quet...';
+  closeWifiDetail();
+  scanAps = [];
+  setWifiView('scan');
+
+  const res = await api('/api/wifi/scan', 'POST', {});
+  btn.disabled = false;
+  btn.textContent = 'Quet WiFi';
+
+  if (!res.ok) {
+    alert(res.error || 'Quet WiFi that bai');
+    setWifiView('saved');
+    return;
+  }
+  scanAps = res.aps || [];
+  renderScanWifi();
+}
+
+async function wificonnectandsave() {
+  if (!selectedSsid) return;
+  const ssid = selectedSsid;
+  const password = $('wifi-pass').value;
+  const btn = $('btn-wifi-connect-save');
+  btn.disabled = true;
+  btn.textContent = 'Dang ket noi...';
+
+  const res = await api('/api/wifi/try', 'POST', {
+    ssid: ssid,
+    password: password,
+    save: true
+  });
+
+  let ok = !!res.connected;
+  let lostAp = false;
+  if (!ok && isNetError(res.error)) {
+    const v = await waitForWifi(ssid);
+    ok = v.ok;
+    lostAp = !v.reachable;
+  }
+
+  btn.disabled = false;
+  btn.textContent = 'Ket noi & Luu';
+
+  if (ok) {
+    closeWifiDetail();
+    refresh();
+    return;
+  }
+  if (lostAp) {
+    alert('Mat ket noi toi AI_BOT - mo lai http://192.168.4.1 de kiem tra');
+  } else {
+    alert(friendlyWifiError(res.error, ssid));
+  }
+  refresh();
+}
+
+async function wifidisconnect() {
+  await api('/api/wifi/disconnect', 'POST', {});
+  refresh();
+}
+
+/* ---------------- BLE ----------------
+ * OUTPUT > BLE Device = danh sach da tung ket noi A2DP (backend tu luu khi
+ * WROOM bao A2DP_CONNECTED, khong co nut "luu" tay).
+ * CAI DAT > BLE = ket qua quet tam thoi cua WROOM.
+ * Khong co mat khau/BLE pairing tren web. */
+
+/* Ten thiet bi A2DP dang ket noi. "" = dang ngat hoac khong ro ten
+ * (firmware WROOM cu khong gui ten). */
+function bleConnectedName() {
+  if (wroomDisconnectPending) return '';
+  const bt = lastState && lastState.bt;
+  if (!bt || !bt.a2dp) return '';
+  if (bt.a2dp_name) return bt.a2dp_name;
+  if (activeBleName) return activeBleName;
+  const saved = (lastState.ble && lastState.ble.saved) || [];
+  if (saved.length === 1) return saved[0];   /* doan khi khong co ten */
+  return '';
+}
+
+/* WROOM in moi thiet bi mot dong:
+ *   0) [audio    ] HP 802                   00:c8:96:ae:53:59 rssi -50
+ * Regex cu gop ca MAC/rssi vao "ten" nen danh sach bi rac. */
+function parseBleLine(ln) {
+  const m = ln.match(
+    /^\s*(\d+)\)\s*\[([^\]]*)\]\s*(.*?)\s+((?:[0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2})\s+rssi\s+(-?\d+)\s*$/);
+  if (!m) return null;
+  const bda = m[4].toLowerCase();
+  return {
+    arg: m[1],
+    tag: m[2].trim(),
+    name: m[3].trim() || bda,   /* thiet bi khong ten -> hien BDA */
+    bda,
+    rssi: parseInt(m[5], 10)
+  };
+}
+
+/* Mot dong chat co the chua ca bang danh sach (nhieu dong) + dong A2DP. */
+function parseBleFromWroom(text) {
+  let changed = false;
+
+  /* "a2dp: da ket noi (MTU 672) | peer=<ten>" */
+  const p = text.match(/\|\s*peer=(.+?)\s*$/i);
+  if (p) {
+    activeBleName = p[1].trim();
+    refresh();
+  }
+
+  text.split(/\r?\n/).forEach(ln => {
+    const dev = parseBleLine(ln);
+    if (!dev) return;
+    const exist = scanBleDevs.find(d => d.bda === dev.bda);
+    if (exist) {
+      exist.arg = dev.arg;
+      exist.name = dev.name;
+      exist.tag = dev.tag;
+      exist.rssi = dev.rssi;
+      changed = true;
+    } else {
+      scanBleDevs.push(dev);
+      changed = true;
+    }
+  });
+  if (changed) renderBleScan();
+}
+
+function finishBleScan(message) {
+  if (bleScanTimer !== null) {
+    clearTimeout(bleScanTimer);
+    bleScanTimer = null;
+  }
+  const btn = $('btn-ble-scan');
+  if (btn) { btn.disabled = false; btn.textContent = 'Quet BT'; }
+  const back = $('btn-ble-back');
+  if (back) back.disabled = false; /* scan xong: cho phep nhan "BLE da luu" */
+  $('ble-scan-status').textContent = message;
+}
+
+/* WROOM bao ket thuc quet bang event qua dong chat. */
+function handleBleScanReply(text) {
+  if (text.includes('cm02-event:devices-ready')) {
+    finishBleScan('Quet xong: ' + (scanBleDevs.length
+      ? scanBleDevs.length + ' thiet bi' : 'da cap nhat danh sach') + '.');
+  } else if (text.includes('cm02-event:devices-empty')) {
+    finishBleScan('Quet xong, khong tim thay thiet bi Bluetooth.');
+  } else if (text.includes('Dang ket noi/phat') ||
+             text.includes('Khong bat dau duoc qua trinh quet')) {
+    finishBleScan(text.trim());
+  }
+}
+
+function setBleView(view) {
+  bleView = view;
+  const back = $('btn-ble-back');
+  if (back) back.style.display = (view === 'scan') ? '' : 'none';
+  const savedList = $('ble-saved-list');
+  const scanList = $('ble-scan-result');
+  if (view === 'scan') {
+    savedList.style.display = 'none';
+    savedList.innerHTML = '';
+    scanList.style.display = '';
+    renderBleScan();
+  } else {
+    savedList.style.display = '';
+    scanList.style.display = 'none';
+    scanList.innerHTML = '';
+    renderBleSaved();
+    if (back) back.disabled = false;
+  }
+}
+
+function renderBleScan() {
+  if (bleView !== 'scan') return;
+  const box = $('ble-scan-result');
+  if (!box) return;
+  box.innerHTML = '';
+  if (!scanBleDevs.length) return;
+  const curName = bleConnectedName();
+
+  scanBleDevs.forEach(dev => {
+    const row = document.createElement('div');
+    row.className = 'net-item';
+    const isConnected = !!curName && curName === dev.name;
+    if (isConnected) row.classList.add('connected');
+
+    const nm = document.createElement('span');
+    nm.className = 'nm';
+    nm.textContent = dev.name;
+
+    const st = document.createElement('span');
+    st.className = 'st';
+    st.textContent = (dev.tag ? dev.tag + ' \u00b7 ' : '') + dev.rssi + 'dBm';
+
+    const btn = document.createElement('button');
+    if (isConnected) {
+      btn.textContent = 'Disconnect';
+      btn.className = 'danger';
+      btn.addEventListener('click', e => { e.stopPropagation(); bledisconnect(); });
+    } else {
+      btn.textContent = 'Connect';
+      btn.className = 'primary';
+      btn.disabled = wroomDisconnectPending;
+      btn.addEventListener('click', e => {
+        e.stopPropagation();
+        /* Uu tien so thu tu WROOM vua in ra (on dinh hon ten); ten chi de
+         * luu vao danh sach khi A2DP ket noi thanh cong. */
+        if (!wroomDisconnectPending) bleconnect(dev.name, dev.arg, btn);
+      });
+    }
+
+    row.append(nm, st, btn);
+    box.appendChild(row);
+  });
+}
+
+/* Mot dong "thiet bi da luu" dung chung cho CAI DAT > BLE va OUTPUT > BLE
+ * (cung du lieu st.ble.saved, cung hanh vi Connect/Disconnect/xoa). */
+function buildBleSavedRow(name, isConnected) {
+  const row = document.createElement('div');
+  row.className = 'net-item';
+  if (isConnected) row.classList.add('connected');
+
+  const nm = document.createElement('span');
+  nm.className = 'nm';
+  nm.textContent = name;
+
+  const btn = document.createElement('button');
+  if (isConnected) {
+    btn.textContent = 'Disconnect';
+    btn.className = 'danger';
+    btn.addEventListener('click', e => { e.stopPropagation(); bledisconnect(); });
+  } else {
+    btn.textContent = 'Connect';
+    btn.className = 'primary';
+    btn.disabled = wroomDisconnectPending;
+    btn.addEventListener('click', e => {
+      e.stopPropagation();
+      /* Khong mat khau: WROOM do ten. */
+      if (!wroomDisconnectPending) bleconnect(name, name, btn);
+    });
+  }
+
+  const xb = document.createElement('button');
+  xb.className = 'xbtn';
+  xb.textContent = 'x';
+  xb.addEventListener('click', async e => {
+    e.stopPropagation();
+    if (!confirm('Xoa ' + name + ' khoi danh sach?')) return;
+    const res = await api('/api/ble/remove', 'POST', { name });
+    if (!res.ok) {
+      alert(res.error || 'Khong xoa duoc thiet bi BLE');
+      return;
+    }
+    refresh();
+  });
+
+  row.append(nm, btn, xb);
+  return row;
+}
+
+function renderBleSaved(bleState) {
+  const st = bleState || lastState;
+  const saved = (st && st.ble && st.ble.saved) || [];
+  const a2dpOn = !wroomDisconnectPending && !!(lastState && lastState.bt && lastState.bt.a2dp);
+  const curName = bleConnectedName();
+
+  /* Cung danh sach hien o 2 noi: CAI DAT > BLE va OUTPUT > BLE. */
+  ['ble-saved-list', 'ble-output-list'].forEach(id => {
+    const box = $(id);
+    if (!box) return;
+    box.innerHTML = '';
+    saved.forEach(name => {
+      box.appendChild(buildBleSavedRow(name, a2dpOn && curName === name));
+    });
+  });
+}
+
+async function bleconnect(name, arg, btn) {
+  const oldText = btn ? btn.textContent : '';
+  if (btn) { btn.disabled = true; btn.textContent = 'Dang ket noi...'; }
+  activeBleName = name;
+  const res = await api('/api/ble/connect', 'POST', { name, arg: arg || name });
+  if (btn) { btn.disabled = false; btn.textContent = oldText; }
+  if (!res.ok) {
+    activeBleName = '';
+    alert(res.error || 'Khong ket noi duoc BT');
+    refresh();
+    return;
+  }
+  setBleView('saved');
+  refresh();
+}
+
+/* Ngat A2DP: khoa nut ngay (wroomDisconnectPending) roi cho /api/state bao
+ * a2dp=false, toi da 8 s. */
+async function bledisconnect() {
+  if (wroomDisconnectPending) return;
+  activeBleName = '';
+  wroomDisconnectPending = true;
+  if (lastState) updateState(lastState);
+
+  const res = await api('/api/ble/disconnect', 'POST', {});
+  if (!res.ok) {
+    wroomDisconnectPending = false;
+    alert(res.error || 'Khong ngat duoc ket noi BT');
+    await refresh();
+    return;
+  }
+
+  const deadline = Date.now() + 8000;
+  while (wroomDisconnectPending && Date.now() < deadline) {
+    await new Promise(resolve => setTimeout(resolve, 700));
+    const st = await api('/api/state');
+    if (st && (st.ok || st.device_state)) updateState(st);
+  }
+  if (wroomDisconnectPending) {
+    wroomDisconnectPending = false;
+    appendLine({
+      ts: Date.now(),
+      r: 'sys',
+      t: 'WROOM: chua xac nhan Disconnect; dang tai lai trang thai.'
+    });
+  }
+  await refresh();
+}
+
+async function blescan() {
+  const btn = $('btn-ble-scan');
+  const back = $('btn-ble-back');
+  scanBleDevs = [];
+  setBleView('scan');
+  btn.disabled = true;
+  btn.textContent = 'Dang quet...';
+  if (back) back.disabled = true; /* khong chuyen view trong luc scan dang chay */
+  $('ble-scan-status').textContent = 'Dang quet Bluetooth (~13 s)...';
+
+  if (bleScanTimer !== null) clearTimeout(bleScanTimer);
+  bleScanTimer = setTimeout(() => {
+    finishBleScan('Qua thoi gian cho ket qua. Kiem tra TCP WROOM roi thu lai.');
+  }, 55000);
+
+  const res = await api('/api/ble/scan', 'POST', {});
+  if (!res.ok) finishBleScan(res.error || 'Khong gui duoc lenh quet Bluetooth.');
+}
+
+/* ---------------- CHON INPUT / OUTPUT (/api/audio) ----------------
+ * Nut chi doi duong audio that trong codec, khong chi doi panel cho dep.
+ * UI dung 'ble' cho than thien; backend dung 'wroom'. */
+const OUTPUT_WIRE = { ble: 'wroom', wroom: 'wroom', spk: 'spk', none: 'none' };
+const OUTPUT_UI = { wroom: 'ble', spk: 'spk', none: 'none' };
+let curOutput = 'ble';
+
+function showOutputPanel(type) {
+  document.querySelectorAll('.output-type-btn').forEach(b => {
+    b.classList.toggle('active', b.dataset.type === type);
+  });
+  document.querySelectorAll('[id^="output-"][id$="-panel"]').forEach(p => p.classList.remove('on'));
+  const panel = $('output-' + type + '-panel');
+  if (panel) panel.classList.add('on');
+}
+
+/* Phan anh /api/state -> UI, khong goi lai API (tranh vong lap). */
+function syncAudio(a) {
+  if (!a) return;
+  if (a.output) curOutput = OUTPUT_UI[a.output] || 'none';
+  showOutputPanel(curOutput);
+}
+
+async function applyAudio(patch = {}) {
+  if (patch.output) curOutput = patch.output;
+  const res = await api('/api/audio', 'POST', {
+    output: OUTPUT_WIRE[curOutput] || 'none'
+  });
+  if (!res.ok) {
+    alert(res.error || 'Loi cau hinh audio');
+    if (lastState && lastState.audio) syncAudio(lastState.audio);
+    return;
+  }
+  refresh();
+}
+
+document.querySelectorAll('.output-type-btn').forEach(btn => {
+  btn.addEventListener('click', () => {
+    showOutputPanel(btn.dataset.type);
+    applyAudio({ output: btn.dataset.type });
+  });
+});
+
+$('btn-w-test').addEventListener('click', () => {
+  if (wroomMp3TestActive) return;
+  setWroomMp3TestActive(true);
+  wcmd('test-mp3');
+});
+
+async function setMicEnabled(enabled) {
+  // Khong cho phep bat mic khi test device dang chay
+  if (enabled && wroomMp3TestActive) {
+    alert('Khong the bat mic khi Test device dang chay. Dung Test device truoc.');
+    return;
+  }
+  const res = await api('/api/mic', 'POST', { enabled });
+  if (!res.ok) alert(res.error || 'Loi bat/tat mic');
+  await refresh();
+}
+
+async function setMicTest(enabled) {
+  if (enabled && wroomMp3TestActive) {
+    alert('Khong the test mic khi Test device dang chay.');
+    return;
+  }
+  const res = await api('/api/mic/test', 'POST', { enabled });
+  if (!res.ok) alert(res.error || 'Loi bat/tat test mic');
+  await refresh();
+}
+
+/* ---------------- AUDIO VIZ ---------------- */
+function initViz() {
+  vizCanvas = $('waveform');
+  if (!vizCanvas) return;
+  vizCtx = vizCanvas.getContext('2d');
+  resizeViz();
+  window.addEventListener('resize', resizeViz);
+  requestAnimationFrame(drawViz);
+}
+
+function resizeViz() {
+  if (!vizCanvas) return;
+  const rect = vizCanvas.parentElement.getBoundingClientRect();
+  vizCanvas.width = rect.width;
+  vizCanvas.height = 100;
+}
+
+function drawViz() {
+  if (!vizCtx) {
+    requestAnimationFrame(drawViz);
+    return;
+  }
+  const w = vizCanvas.width;
+  const h = vizCanvas.height;
+  vizCtx.fillStyle = '#0d1220';
+  vizCtx.fillRect(0, 0, w, h);
+  vizCtx.strokeStyle = '#4f8cff';
+  vizCtx.lineWidth = 2;
+  vizCtx.beginPath();
+  for (let i = 0; i < w; i++) {
+    let amplitude = 0;
+    if (micSamples.length > 1) {
+      const sampleIndex = i * (micSamples.length - 1) / Math.max(1, w - 1);
+      const lo = Math.floor(sampleIndex);
+      const hi = Math.min(lo + 1, micSamples.length - 1);
+      const mix = sampleIndex - lo;
+      amplitude = (micSamples[lo] * (1 - mix) + micSamples[hi] * mix) / 32768;
+    }
+    const y = h / 2 - amplitude * h * 0.45;
+    if (i === 0) vizCtx.moveTo(i, y);
+    else vizCtx.lineTo(i, y);
+  }
+  vizCtx.stroke();
+  requestAnimationFrame(drawViz);
+}
+
+async function pollMicSignal() {
+  if (micSignalRequestPending || !lastState ||
+      !(lastState.mic && (lastState.mic.enabled || lastState.mic.test))) return;
+  micSignalRequestPending = true;
+  try {
+    const signal = await api('/api/mic/signal');
+    if (signal && signal.ok && Array.isArray(signal.samples)) {
+      micSamples = signal.samples;
+    }
+  } finally {
+    micSignalRequestPending = false;
+  }
+}
+
+/* ---------------- STATE UPDATE ---------------- */
+function updateState(st) {
+  if (!st) return;
+  if (wroomDisconnectPending && st.bt && !st.bt.a2dp) {
+    wroomDisconnectPending = false;
+  }
+  lastState = st;
+
+  /* uptime/heap/psram: ban rut gon cua /api/state; firmware cu chi co
+   * uptime_s/heap_int/heap_psram nen van phai fallback. */
+  const uptime = (st.uptime != null) ? st.uptime : (st.uptime_s || 0);
+  const heap = (st.heap != null) ? st.heap : ((st.heap_int || 0) / 1024);
+  const psram = (st.psram != null) ? st.psram : ((st.heap_psram || 0) / 1024);
+  $('ver').textContent = st.version || '';
+  $('devinfo').textContent =
+    (st.board || '-') +
+    ' | ' + (st.device_state || '-') +
+    ' | Uptime: ' + Math.round(uptime) + 's' +
+    ' | Heap: ' + Math.round(heap) + 'KB' +
+    (psram ? ' / PSRAM: ' + Math.round(psram) + 'KB' : '');
+
+  /* ----- WiFi / AP / mDNS: IP bam duoc de mo tab moi ----- */
+  if (st.wifi) {
+    const ip = st.wifi.ip || '-';
+    const ipHtml = (ip !== '-' && ip !== '0.0.0.0')
+      ? '<a href="http://' + ip + '/" target="_blank">' + ip + '</a>' : ip;
+    setBadge('b-wifi', st.wifi.connected ? 'OK' : 'OFF', st.wifi.connected ? 'on' : 'off');
+    setBadge('b-ap', st.wifi.ssid || '-', st.wifi.connected ? 'on' : 'mid');
+    $('sta-info').innerHTML = 'STA IP: <b>' + ipHtml + '</b>';
+    $('rssi-info').innerHTML = 'RSSI: <b>' + (st.wifi.rssi || 0) + ' dBm</b>';
+    /* Chi ve lai danh sach khi du lieu doi -> khong pha nut dang bam
+     * (poller se rebuild DOM lien tuc neu ve moi lan). */
+    const wifiSig = JSON.stringify([st.wifi.saved, st.wifi.connected, st.wifi.ssid]);
+    if (wifiSig !== lastWifiSig) {
+      lastWifiSig = wifiSig;
+      renderSavedWifi(st.wifi);
+    }
+  }
+
+  if (st.ap) {
+    const apIp = st.ap.ip || '192.168.4.1';
+    $('ap-info').innerHTML = 'AP IP: <b><a href="http://' + apIp +
+      '/" target="_blank">' + apIp + '</a></b>';
+  }
+
+  const host = (st.mdns && st.mdns.hostname) ? st.mdns.hostname : 'ai_bot';
+  $('mdns-info').innerHTML = 'mDNS: <b><a href="http://' + host +
+    '.local/" target="_blank">' + host + '.local</a></b>';
+
+  /* ----- Bluetooth / loa ----- */
+  const wroomConnected = !wroomDisconnectPending && !!(st.bt && st.bt.a2dp);
+  if (st.bt) {
+    setBadge('b-tcp', st.bt.tcp ? 'OK' : 'OFF', st.bt.tcp ? 'on' : 'off');
+    setBadge('b-spk', wroomConnected ? 'OK' : 'OFF', wroomConnected ? 'on' : 'off');
+    setBadge('ble-a2dp', wroomConnected ? 'Connected' : 'Disconnected',
+             wroomConnected ? 'on' : 'off');
+    setBadge('ble-tcp', st.bt.tcp ? 'OK' : 'OFF', st.bt.tcp ? 'on' : 'off');
+  }
+
+  /* OUTPUT panel: danh sach thiet bi da luu duoc ve o renderBleSaved()
+   * (cung du lieu voi CAI DAT > BLE), khong con dong "lan ket noi gan nhat". */
+
+  /* ----- Audio path ----- */
+  setBadge('b-mic', (st.mic && st.mic.active) ? 'ON' : 'OFF',
+           (st.mic && st.mic.active) ? 'on' : 'off');
+  const aiAvailable = !!(st.ai_ready && st.wifi && st.wifi.connected);
+  setBadge('b-ai', aiAvailable ? 'READY' : 'WAIT',
+           aiAvailable ? 'on' : 'mid');
+  setBadge('b-pcm', st.pcm_stream ? 'ON' : 'OFF', st.pcm_stream ? 'on' : 'off');
+
+  /* Duong audio that trong codec: input/output cua /api/state. */
+  if (st.audio) syncAudio(st.audio);
+
+  const micEnabled = !!(st.mic && st.mic.enabled);
+  const micTestEnabled = !!(st.mic && st.mic.test);
+  const micBusy = wroomMp3TestActive;
+  const micToggle = $('btn-mic-toggle');
+  const micTestButton = $('btn-mic-test');
+  micToggle.disabled = micBusy;
+  micTestButton.disabled = micBusy ||
+    !!(st.device_state !== 'idle' && !micTestEnabled);
+  micToggle.textContent = micEnabled ? 'Tat mic' : 'Bat mic';
+  micTestButton.textContent = micTestEnabled ? 'Dung test' : 'Test mic';
+  $('mic-note').textContent = micBusy
+    ? 'Test device dang chay: mic va test mic da tat'
+    : (micTestEnabled
+    ? ((curOutput === 'none' ||
+        (curOutput === 'ble' && !(st.bt && st.bt.a2dp)))
+        ? 'Test local: chi hien thi song mic'
+        : 'Test local: khong gui len AI')
+    : (micEnabled ? 'Mic bat; test mic va test device bi khoa'
+                   : 'Mic tat; test device duoc san sang'));
+  if (!micEnabled && !micTestEnabled) micSamples = [];
+
+  $('chat-note').textContent = aiAvailable
+    ? 'AI san sang'
+    : 'Dang ket noi AI server...';
+
+  if (Array.isArray(st.chat)) {
+    if (ignoreChatUntilFirstState) {
+      st.chat.forEach(line => seenLines.add(chatLineKey(line)));
+      ignoreChatUntilFirstState = false;
+    } else {
+      st.chat.forEach(appendLine);
+    }
+  }
+
+  /* ----- BLE: saved list + pending + thiet bi dang phat ----- */
+  if (st.ble) {
+    $('ble-pending').textContent = wroomDisconnectPending
+      ? 'Dang ngat ket noi...'
+      : (st.ble.pending ? 'Dang ket noi...' : '');
+    const bleSig = JSON.stringify([
+      st.ble.saved, wroomConnected, bleConnectedName(), st.ble.pending
+    ]);
+    if (bleSig !== lastBleSig) {
+      lastBleSig = bleSig;
+      renderBleSaved(st);
+      renderBleScan();
+    }
+  }
+
+  /* ----- WROOM control panel: chi bat khi A2DP noi that ----- */
+  const wroomControls = $('wroom-controls');
+  if (wroomControls) {
+    wroomControls.hidden = curOutput !== 'ble';
+    wroomControls.classList.toggle('disconnected', !wroomConnected);
+    $('w-vol').disabled = !wroomConnected;
+    $('w-vol-lbl').textContent = $('w-vol').value;
+    const testButton = $('btn-w-test');
+    if (testButton) {
+      testButton.disabled = curOutput !== 'ble' || !wroomConnected ||
+        wroomMp3TestActive || micEnabled || micTestEnabled;
+    }
+    $('wroom-note').textContent = wroomConnected
+      ? '' : 'Chưa kết nối loa - chọn thiết bị trong CÀI ĐẶT > BLE.';
+  }
+}
+
+async function refresh() {
+  const st = await api('/api/state');
+  /* st.ok=true la envelope moi; van chap nhan firmware cu (khong co ok). */
+  if (st && (st.ok || st.device_state)) {
+    updateState(st);
+  }
+}
+
+/* ---------------- EVENT LISTENERS ---------------- */
+$('btn-send-chat').addEventListener('click', sendChat);
+$('chat-text').addEventListener('keydown', e => { if (e.key === 'Enter') sendChat(); });
+$('btn-clear-chat').addEventListener('click', clearChat);
+
+$('w-vol').addEventListener('input', e => { $('w-vol-lbl').textContent = e.target.value; });
+$('w-vol').addEventListener('change', e => {
+  const vol = parseInt(e.target.value);
+  wcmd('vol ' + vol);
+});
+
+$('btn-mic-toggle').addEventListener('click', () => {
+  setMicEnabled(!(lastState && lastState.mic && lastState.mic.enabled));
+});
+$('btn-mic-test').addEventListener('click', () => {
+  setMicTest(!(lastState && lastState.mic && lastState.mic.test));
+});
+
+$('btn-wifi-scan').addEventListener('click', wifiscan);
+$('btn-wifi-back').addEventListener('click', () => setWifiView('saved'));
+$('btn-wifi-connect-save').addEventListener('click', wificonnectandsave);
+$('btn-wifi-cancel').addEventListener('click', closeWifiDetail);
+
+$('btn-ble-scan').addEventListener('click', blescan);
+$('btn-ble-back').addEventListener('click', async () => {
+  /* Yeucau WROOM gui danh sach thiet bi da luu, roi moi hien view saved */
+  await api('/api/ble/list', 'POST', {});
+  setBleView('saved');
+});
+
+$('btn-reboot').addEventListener('click', async () => {
+  if (confirm('Khoi dong lai thiet bi?')) {
+    await api('/api/reboot', 'POST', {});
+  }
+});
+
+$('btn-wifi-clear').addEventListener('click', async () => {
+  if (confirm('Xoa tat ca WiFi da luu?')) {
+    await api('/api/wifi/clear', 'POST', {});
+    refresh();
+  }
+});
+
+$('btn-ble-clear').addEventListener('click', async () => {
+  if (confirm('Xoa tat ca BLE da luu?')) {
+    await api('/api/ble/clear', 'POST', {});
+    refresh();
+  }
+});
+
+$('set-nav').addEventListener('change', e => {
+  document.querySelectorAll('.panel').forEach(p => p.classList.remove('on'));
+  $('p-' + e.target.value).classList.add('on');
+  if (e.target.value === 'wifi') {
+    closeWifiDetail();
+    setWifiView('saved');    /* chon WiFi -> hien danh sach da luu */
+  } else if (e.target.value === 'ble') {
+    setBleView('saved');     /* chon BLE -> hien danh sach da tung ket noi */
+  }
+});
+
+/* ---------------- INIT ---------------- */
+/* Mo panel CAI DAT dau tien (WiFi) ngay khi tai trang - truoc day khong panel
+ * nao co class .on nen khu CAI DAT trong tron (thieu ca nut Quet WiFi). */
+$('p-' + $('set-nav').value).classList.add('on');
+refresh();
+initViz();
+setInterval(pollMicSignal, 100);
+
+/* SSE: state + tung dong chat duoc day ngay khi co thay doi (khong doi poll),
+ * giong ban web console da test truoc day. Poll 10 s chi la du phong khi
+ * EventSource bi chan/rot. */
+if (window.EventSource) {
+  const es = new EventSource('/api/events');
+  es.addEventListener('state', e => {
+    try { updateState(JSON.parse(e.data)); } catch (_) {}
+  });
+  es.addEventListener('line', e => {
+    try { appendLine(JSON.parse(e.data)); } catch (_) {}
+  });
+}
+setInterval(refresh, 10000);
+</script>
+</body>
+</html>

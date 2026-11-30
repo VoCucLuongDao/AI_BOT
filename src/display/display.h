@@ -1,23 +1,12 @@
 #ifndef DISPLAY_H
 #define DISPLAY_H
 
-#include "emoji_collection.h"
-
-#ifndef CONFIG_USE_EMOTE_MESSAGE_STYLE
-#define HAVE_LVGL 1
-#include <lvgl.h>
-#endif
-
 #include <esp_timer.h>
 #include <esp_log.h>
 #include <esp_pm.h>
 
 #include <string>
 #include <chrono>
-
-// Forward declarations for weather structures
-struct IdleCardInfo;
-struct WeatherInfo;
 
 class Theme {
 public:
@@ -58,12 +47,6 @@ public:
 
     // For rotation display
     virtual bool SetRotation(int rotation_degree, bool save_setting) { return false; }
-    
-#ifdef CONFIG_WEATHER_IDLE_DISPLAY_ENABLE
-    // For weather idle card
-    virtual void ShowIdleCard(const IdleCardInfo& info) {}
-    virtual void HideIdleCard() {}
-#endif
 
     inline int width() const { return width_; }
     inline int height() const { return height_; }

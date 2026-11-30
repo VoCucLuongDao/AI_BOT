@@ -1,4 +1,5 @@
 #include "wifi_station.h"
+#include <cstdio>
 #include <cstring>
 #include <algorithm>
 
@@ -16,6 +17,9 @@
 #define TAG "WifiStation"
 #define WIFI_EVENT_CONNECTED BIT0
 #define MAX_RECONNECT_COUNT 5
+/* So lan tu thu lai trong TryConnect() khi auth that bai ngay lap tuc.
+ * Doi kenh AP (CSA) de theo router moi lam auth rot truoc khi kip assoc. */
+#define TEST_CONNECT_MAX_RETRY 4
 
 WifiStation& WifiStation::GetInstance() {
     static WifiStation instance;
@@ -277,7 +281,7 @@ void WifiStation::StartConnect() {
 }
 
 int8_t WifiStation::GetRssi() {
-    // Get station info
+    if (!IsConnected()) return 0;  /* khong connected -> rssi = 0 */
     wifi_ap_record_t ap_info;
     ESP_ERROR_CHECK(esp_wifi_sta_get_ap_info(&ap_info));
     return ap_info.rssi;
@@ -301,6 +305,8 @@ bool WifiStation::TryConnect(const std::string& ssid, const std::string& passwor
     }
 
     test_connect_ = true;
+    test_connect_issued_ = false;
+    test_retry_ = 0;
     if (retry_timer_ != nullptr) {
         esp_timer_stop(retry_timer_);
     }
@@ -326,9 +332,11 @@ bool WifiStation::TryConnect(const std::string& ssid, const std::string& passwor
         test_connect_ = false;
         return false;
     }
+    test_connect_issued_ = true;
     err = esp_wifi_connect();
     if (err != ESP_OK) {
         test_connect_ = false;
+        test_connect_issued_ = false;
         return false;
     }
 
@@ -341,6 +349,7 @@ bool WifiStation::TryConnect(const std::string& ssid, const std::string& passwor
         strcmp(reinterpret_cast<const char*>(ap_info.ssid), ssid.c_str()) == 0;
 
     test_connect_ = false;
+    test_connect_issued_ = false;
     if (!right_ssid) {
         /* Fail: chan auto-reconnect retry lai config sai vua test -
          * ep luong ve connect_queue_/scan cua cac mang da luu. */
@@ -352,6 +361,65 @@ bool WifiStation::TryConnect(const std::string& ssid, const std::string& passwor
     /* Thanh cong: cap nhat state de callback/log dung, giong StartConnect. */
     ssid_ = ssid;
     password_ = password;
+    return true;
+}
+
+bool WifiStation::StartSoftAp(const char* ssid, const char* password,
+                              uint8_t channel, uint8_t max_connection) {
+    if (ssid == nullptr || ssid[0] == '\0' || password == nullptr) {
+        return false;
+    }
+    /* Idempotent: neu AP da start roi thi khong goi esp_wifi_set_config()
+     * lai (config lai se restart AP -> AP_STOP/AP_START -> mat client). */
+    if (soft_ap_started_) {
+        return true;
+    }
+    if (ap_netif_ == nullptr) {
+        ap_netif_ = esp_netif_create_default_wifi_ap();
+        if (ap_netif_ == nullptr) {
+            ESP_LOGE(TAG, "Khong tao duoc AP netif");
+            return false;
+        }
+    }
+
+    /* Mode la trang thai toan cuc cua driver: chi noi rong them AP bit,
+     * khong ghi de STA (STA dang chay scan/connect toi router). */
+    wifi_mode_t mode = WIFI_MODE_NULL;
+    if (esp_wifi_get_mode(&mode) == ESP_OK && (mode & WIFI_MODE_AP) == 0) {
+        const wifi_mode_t target =
+            static_cast<wifi_mode_t>(mode | WIFI_MODE_AP);
+        const esp_err_t err = esp_wifi_set_mode(target);
+        if (err != ESP_OK) {
+            ESP_LOGE(TAG, "esp_wifi_set_mode(AP|STA): %s", esp_err_to_name(err));
+            return false;
+        }
+    }
+
+    wifi_config_t config{};
+    std::snprintf(reinterpret_cast<char*>(config.ap.ssid),
+                  sizeof(config.ap.ssid), "%s", ssid);
+    std::snprintf(reinterpret_cast<char*>(config.ap.password),
+                  sizeof(config.ap.password), "%s", password);
+    config.ap.ssid_len = static_cast<uint8_t>(std::strlen(ssid));
+    config.ap.channel = channel;
+    config.ap.max_connection = max_connection;
+    config.ap.authmode = WIFI_AUTH_WPA2_PSK;
+    /* Tat PMF: capable=true khien AP gui SA Query dinh ky (802.11w). WROOM
+     * vua stream A2DP vua decode Opus/WiFi -> doi khi miss 6 response ->
+     * AP disassoc (reason 209 SA_QUERY_TIMEOUT) -> TCP rot, A2DP re.
+     * Link point-to-point nay khong can protected management frames. */
+    config.ap.pmf_cfg.capable = false;
+    config.ap.pmf_cfg.required = false;
+
+    const esp_err_t err = esp_wifi_set_config(WIFI_IF_AP, &config);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "esp_wifi_set_config(AP): %s", esp_err_to_name(err));
+        return false;
+    }
+    soft_ap_started_ = true;
+    ESP_LOGI(TAG, "SoftAP '%s' san sang (kenh %u, toi da %u client)",
+             ssid, static_cast<unsigned>(channel),
+             static_cast<unsigned>(max_connection));
     return true;
 }
 
@@ -371,9 +439,30 @@ void WifiStation::WifiEventHandler(void* arg, esp_event_base_t event_base, int32
         this_->HandleScanResult();
     } else if (event_id == WIFI_EVENT_STA_DISCONNECTED) {
         xEventGroupClearBits(this_->event_group_, WIFI_EVENT_CONNECTED);
-        if (this_->test_connect_ || this_->suspend_) {
-            /* TryConnect()/Suspend() dang giu: khong auto-reconnect,
-             * khong StartConnect, de ben ngoai toan quyen quyet dinh. */
+        if (this_->test_connect_) {
+            /* TryConnect() dang thu mot mang moi. Ngay sau khi AP phai doi
+             * kenh (CSA) de theo router moi, driver co the bao auth that bai
+             * tuc thi ("auth -> init (0x8a0)") va KHONG tu thu lai -> neu
+             * bo qua, WaitForConnected() doi het 12 s roi bao that bai du
+             * lan bam sau ket noi duoc ngay. Tu thu lai vai lan o day.
+             * test_connect_issued_: bo qua event cua esp_wifi_disconnect()
+             * phat ra TRUOC khi kip set config moi (tranh connect lai mang cu). */
+            if (this_->test_connect_issued_ &&
+                this_->test_retry_ < TEST_CONNECT_MAX_RETRY) {
+                auto* ev = static_cast<wifi_event_sta_disconnected_t*>(event_data);
+                const unsigned reason = ev ? ev->reason : 0;
+                const int attempt = this_->test_retry_ + 1;   /* volatile: tranh ++ */
+                this_->test_retry_ = attempt;
+                const esp_err_t ret = esp_wifi_connect();
+                ESP_LOGW(TAG, "TryConnect: rot (reason %u), thu lai %d/%d -> %s",
+                         reason, attempt, TEST_CONNECT_MAX_RETRY,
+                         esp_err_to_name(ret));
+            }
+            return;
+        }
+        if (this_->suspend_) {
+            /* Suspend() dang giu: khong auto-reconnect, khong StartConnect,
+             * de ben ngoai toan quyen quyet dinh. */
             return;
         }
         if (this_->reconnect_count_ < MAX_RECONNECT_COUNT) {

@@ -249,7 +249,8 @@ bool AudioService::ReadAudioData(std::vector<int16_t>& data, int sample_rate, in
 
 void AudioService::AudioInputTask() {
     while (true) {
-        EventBits_t bits = xEventGroupWaitBits(event_group_, AS_EVENT_AUDIO_TESTING_RUNNING |
+        EventBits_t bits = xEventGroupWaitBits(event_group_, AS_EVENT_MIC_TEST_RUNNING |
+            AS_EVENT_AUDIO_TESTING_RUNNING |
             AS_EVENT_WAKE_WORD_RUNNING | AS_EVENT_AUDIO_PROCESSOR_RUNNING,
             pdFALSE, pdFALSE, portMAX_DELAY);
 
@@ -259,6 +260,26 @@ void AudioService::AudioInputTask() {
         if (audio_input_need_warmup_) {
             audio_input_need_warmup_ = false;
             vTaskDelay(pdMS_TO_TICKS(120));
+            continue;
+        }
+
+        /* Local mic loopback/monitor: this path never enters the AI send queue. */
+        if (bits & AS_EVENT_MIC_TEST_RUNNING) {
+            std::vector<int16_t> data;
+            const int sample_rate = codec_->input_sample_rate();
+            const int samples = sample_rate * OPUS_FRAME_DURATION_MS / 1000;
+            if (sample_rate > 0 && ReadAudioData(data, sample_rate, samples)) {
+                if (codec_->IsOutputReady()) {
+                    if (!codec_->output_enabled()) {
+                        esp_timer_stop(audio_power_timer_);
+                        esp_timer_start_periodic(
+                            audio_power_timer_, AUDIO_POWER_CHECK_INTERVAL_MS * 1000);
+                        codec_->EnableOutput(true);
+                    }
+                    codec_->OutputData(data);
+                    UpdateOutputTimestamp();
+                }
+            }
             continue;
         }
 
@@ -333,8 +354,7 @@ void AudioService::AudioOutputTask() {
         audio_queue_cv_.notify_all();
         lock.unlock();
 
-        if (!media_enabled_) {
-            /* Media disabled: throw the PCM away instead of driving the codec. */
+        if (!codec_->IsOutputReady()) {
             continue;
         }
 
@@ -531,10 +551,10 @@ void AudioService::EnableWakeWordDetection(bool enable) {
         return;
     }
 
-    if (enable && !media_enabled_) {
-        // Media disabled -> never open the microphone, whoever asks for it
+    if (enable && !mic_enabled_) {
+        // Mic disabled -> never open the microphone, whoever asks for it
         // (application, power-save timer, sleep timer, ...).
-        ESP_LOGW(TAG, "Ignoring wake word enable: media is disabled");
+        ESP_LOGW(TAG, "Ignoring wake word enable: microphone is disabled");
         return;
     }
 
@@ -556,8 +576,8 @@ void AudioService::EnableWakeWordDetection(bool enable) {
 }
 
 void AudioService::EnableVoiceProcessing(bool enable) {
-    if (enable && !media_enabled_) {
-        ESP_LOGW(TAG, "Ignoring voice processing enable: media is disabled");
+    if (enable && !mic_enabled_) {
+        ESP_LOGW(TAG, "Ignoring voice processing enable: microphone is disabled");
         return;
     }
 
@@ -602,34 +622,27 @@ void AudioService::EnableDeviceAec(bool enable) {
     audio_processor_->EnableDeviceAec(enable);
 }
 
-void AudioService::SetMediaEnabled(bool enable) {
-    const bool changed = (media_enabled_ != enable);
-    media_enabled_ = enable;
+void AudioService::SetMicEnabled(bool enable) {
+    mic_enabled_ = enable;
+    if (!enable) {
+        EnableVoiceProcessing(false);
+        EnableWakeWordDetection(false);
+    }
+    ESP_LOGI(TAG, "Microphone %s; audio output remains independently routed",
+             enable ? "enabled" : "disabled");
+}
 
+void AudioService::EnableMicTest(bool enable) {
     if (enable) {
-        if (changed) {
-            ESP_LOGW(TAG, "Media ENABLED: mic and speaker are available again");
+        xEventGroupSetBits(event_group_, AS_EVENT_MIC_TEST_RUNNING);
+        ESP_LOGI(TAG, "Starting local microphone test");
+    } else {
+        xEventGroupClearBits(event_group_, AS_EVENT_MIC_TEST_RUNNING);
+        if (codec_ != nullptr &&
+            codec_->GetAudioOutputType() == AudioOutputType::kWroom) {
+            codec_->EndCompressedStream();
         }
-        return;
-    }
-
-    /* Microphone side: wake word + voice streaming. */
-    EnableVoiceProcessing(false);
-    EnableWakeWordDetection(false);
-
-    /* Speaker side: mute now; the audio_output task never re-enables it while
-     * media is disabled. */
-    if (codec_ != nullptr && codec_->output_enabled()) {
-        codec_->EnableOutput(false);
-    }
-
-    if (changed) {
-        /* Drop anything still queued so no stale audio leaks out. */
-        std::lock_guard<std::mutex> lock(audio_queue_mutex_);
-        audio_playback_queue_.clear();
-        audio_decode_queue_.clear();
-        audio_send_queue_.clear();
-        ESP_LOGW(TAG, "Media DISABLED: mic and speaker are off (text only)");
+        ESP_LOGI(TAG, "Stopping local microphone test");
     }
 }
 
@@ -638,8 +651,8 @@ void AudioService::SetCallbacks(AudioServiceCallbacks& callbacks) {
 }
 
 void AudioService::PlaySound(const std::string_view& ogg) {
-    if (!media_enabled_) {
-        ESP_LOGD(TAG, "%s Media disabled, sound skipped", __func__);
+    if (!codec_->IsOutputReady()) {
+        ESP_LOGD(TAG, "%s No audio output selected, sound skipped", __func__);
         return;
     }
 
@@ -748,6 +761,13 @@ bool AudioService::IsIdle() {
 }
 
 void AudioService::ResetDecoder() {
+    /* Bao WROOM dong Opus stream (OPUS_END) TRUOC khi xoa queue. Khong giu
+     * audio_queue_mutex_ trong luc SendPcmPacket (TCP send co the block):
+     * neu khong gui END, WROOM giu s_pcm_mode=true va A2DP tiep tuc phat
+     * im lang -> phien TTS sau bi "media ctrl THAT BAI". */
+    if (codec_ != nullptr) {
+        codec_->EndCompressedStream();
+    }
     std::lock_guard<std::mutex> lock(audio_queue_mutex_);
     opus_decoder_->ResetState();
     timestamp_queue_.clear();

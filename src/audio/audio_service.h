@@ -55,6 +55,7 @@
 #define AS_EVENT_WAKE_WORD_RUNNING          (1 << 1)
 #define AS_EVENT_AUDIO_PROCESSOR_RUNNING    (1 << 2)
 #define AS_EVENT_PLAYBACK_NOT_EMPTY         (1 << 3)
+#define AS_EVENT_MIC_TEST_RUNNING           (1 << 4)
 
 struct AudioServiceCallbacks {
     std::function<void(void)> on_send_queue_available;
@@ -105,16 +106,8 @@ public:
     void EnableAudioTesting(bool enable);
     void EnableDeviceAec(bool enable);
 
-    /*
-     * Turn the "media" path (microphone + speaker) on or off.
-     *
-     * Disabled  -> text-only client: no wake word, no mic streaming, no speaker
-     *              output (UI sounds are muted as well). Networking and the
-     *              display keep working, so text queries still reach the server.
-     * Enabled   -> normal voice assistant behaviour.
-     */
-    void SetMediaEnabled(bool enable);
-    bool IsMediaEnabled() const { return media_enabled_; }
+    void SetMicEnabled(bool enable);
+    void EnableMicTest(bool enable);
 
     void SetCallbacks(AudioServiceCallbacks& callbacks);
 
@@ -175,7 +168,7 @@ private:
     bool voice_detected_ = false;
     bool service_stopped_ = true;
     bool audio_input_need_warmup_ = false;
-    volatile bool media_enabled_ = true;
+    volatile bool mic_enabled_ = true;
 
     esp_timer_handle_t audio_power_timer_ = nullptr;
     std::chrono::steady_clock::time_point last_input_time_;

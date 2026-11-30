@@ -1,15 +1,17 @@
 #include "bt_link.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cerrno>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <fcntl.h>
+#include <mutex>
+#include <string>
 
 #include <esp_event.h>
 #include <esp_log.h>
-#include <esp_netif.h>
 #include <esp_timer.h>
 #include <esp_wifi.h>
 #include <freertos/FreeRTOS.h>
@@ -19,7 +21,9 @@
 #include <lwip/inet.h>
 #include <lwip/sockets.h>
 
-#include "uart_console.h"
+#include "ble_store.h"
+#include "wifi_station.h"
+#include "web/web_console.h"
 #include "s3_pcm_streamer.h"
 
 #define TAG "BtLink"
@@ -29,13 +33,11 @@ namespace {
 constexpr int kQueueLen = 8;
 constexpr int kStatusQueueLen = 24;
 constexpr int kCommandRetryGapMs = 500;
-constexpr int64_t kCommandRetryWindowUs = 6500 * 1000;
 constexpr int64_t kReplyTimeoutUs = 8 * 1000 * 1000;
 constexpr int64_t kRemoteBusyTimeoutUs = 60 * 1000 * 1000;
 
 QueueHandle_t g_tx_queue;
 QueueHandle_t g_rx_queue;
-QueueHandle_t g_cm02_event_queue;
 TaskHandle_t g_task;
 TaskHandle_t g_server_task;
 SemaphoreHandle_t g_socket_mutex;
@@ -44,36 +46,43 @@ volatile bool g_wifi_started;
 volatile bool g_ap_started;
 volatile bool g_ready;
 volatile bool g_heard_wroom;
-volatile bool g_cm02_workflow_active;
 volatile bool g_wroom_busy;
 volatile bool g_pending_reply;
 volatile int64_t g_last_rx_us;
-volatile int64_t g_remote_busy_since_us;
+std::atomic<int64_t> g_remote_busy_since_us{0};
 volatile uint8_t g_wroom_busy_seq;
 volatile uint8_t g_pending_seq;
 volatile bool g_opus_a2dp_ready;   /* WROOM bao A2DP da stream that */
 volatile bool g_a2dp_connected;    /* WROOM broadcast 'a2dp: da ket noi/ngat' */
-volatile bool g_devices_list_done; /* WROOM da in xong device list ('devices') */
+/* Ten thiet bi A2DP dang ket noi (WROOM gui kem sau ' | peer='). */
+std::mutex g_a2dp_name_mutex;
+std::string g_a2dp_name;
 volatile uint32_t g_conn_epoch;    /* dem lan WROOM TCP connect thanh cong */
 uint8_t g_seq;
 int g_client_socket = -1;
 int g_udp_socket = -1;                 /* UDP send OPUS_DATA toi WROOM */
 sockaddr_in g_udp_peer{};              /* IP WROOM (tu TCP peer) + port co dinh */
 volatile bool g_udp_ready;
+std::atomic<uint16_t> g_udp_seq{0};    /* seq 16-bit cho datagram OPUS_DATA */
 char g_pending_command[BT_LINK_TEXT_LEN];
 int64_t g_pending_us;
 int64_t g_pending_timeout_us;
 int64_t g_last_command_tx_us;
-esp_netif_t* g_ap_netif;
 esp_event_handler_instance_t g_wifi_event_instance;
 
 int64_t TimeoutForCommand(const char* command) {
     /* Quet BT tren WROOM (cm01, ~13-40s + ghi NVS), connect = toi da 3 lan
-     * thu x 15s -> can cua so rong de khong bao "khong nhan duoc phan hoi"
-     * giua chung (lenh van chay xong, chi la pending flag bi clear som). */
+     * thu x 15s.  Tu firmware moi, 'connect <ten>' co the tu quet lai truoc
+     * khi ket noi (WROOM vua xoa flash/chua scan) nen cua so phai du cho ca
+     * scan lan connect; ACK LINK_BUSY van den ngay. */
     if (std::strncmp(command, "connect ", 8) == 0 ||
-        std::strncmp(command, "cm01", 4) == 0) {
-        return 60 * 1000 * 1000;
+        std::strncmp(command, "cm01", 4) == 0 ||
+        std::strcmp(command, "scan") == 0) {
+        /* 'scan' tren WROOM = quet BT ~13-40s + ghi NVS (nhu cm01). */
+        return 150 * 1000 * 1000;
+    }
+    if (std::strcmp(command, "test-mp3") == 0) {
+        return 75 * 1000 * 1000;
     }
     if (std::strcmp(command, "list") == 0 || std::strcmp(command, "devices") == 0) {
         return 10 * 1000 * 1000;
@@ -176,94 +185,114 @@ void QueueStatusText(const char* text) {
 }
 
 void HandleStatus(const bt_link_packet_t& pkt) {
-    if (pkt.type != BT_LINK_MSG_STATUS || pkt.length == 0 ||
+    /* STATUS payload (protocol v3): [0]=code, [1..]=NUL-terminated text.
+     * Quyet dinh dua tren `code`; `text` chi de hien thi nen doi cau chu /
+     * ngon ngu khong lam hong peer. */
+    if (pkt.type != BT_LINK_MSG_STATUS || pkt.length < 2 ||
         pkt.length > sizeof(pkt.data.text) ||
-        std::memchr(pkt.data.text, '\0', pkt.length) == nullptr) {
+        std::memchr(pkt.data.text + 1, '\0', pkt.length - 1) == nullptr) {
         return;
     }
-    const char* text = pkt.data.text;
+    const uint8_t code = static_cast<uint8_t>(pkt.data.text[0]);
+    const char* text = pkt.data.text + 1;
     const bool first_contact = !g_heard_wroom;
     g_last_rx_us = esp_timer_get_time();
     g_heard_wroom = true;
 
-    if (std::strcmp(text, "link:busy") == 0) {
-        g_wroom_busy = true;
-        g_wroom_busy_seq = pkt.seq;
-        g_remote_busy_since_us = g_last_rx_us;
-        return;
-    }
-    if (std::strcmp(text, "link:idle") == 0) {
-        if (pkt.seq == g_wroom_busy_seq) {
-            g_wroom_busy = false;
-            g_remote_busy_since_us = 0;
-        }
-        return;
-    }
-    if (std::strcmp(text, "link:connected") == 0) {
-        if (first_contact) {
-            /* Link local S3<->WROOM qua SoftAP AI_BOT - KHONG phai STA/
-             * internet, khong lien quan AI server. */
-            QueueStatusText("WROOM link local OK (AP AI_BOT, khong phai internet)");
-        }
-        return;
-    }
-    if (std::strcmp(text, "stream:pause") == 0) {
-        S3PcmStreamer::SetPaused(true);
-        return;
-    }
-    if (std::strcmp(text, "opus:a2dp-ready") == 0) {
-        g_opus_a2dp_ready = true;
-        return;
-    }
-    /* WROOM broadcast trang thai A2DP moi khi ACL/A2DP connect/disconnect;
-     * console dung de kiem tra precondition truoc khi test audio.
-     * "a2dp: da ket noi" la prefix (dong that co them " (MTU ...)"). */
-    if (std::strncmp(text, "a2dp: da ket noi", 16) == 0) {
-        g_a2dp_connected = true;
-    } else if (std::strcmp(text, "a2dp: da ngat ket noi") == 0) {
-        g_a2dp_connected = false;
-    }
-    /* Cuoi device list WROOM luon in 1 trong 2 dong nay -> danh dau list
-     * da ve xong de console khoi phai doan bang delay co dinh. */
-    if (std::strncmp(text, "(chon thiet bi", 12) == 0 ||
-        std::strncmp(text, "Chua co thiet bi", 15) == 0) {
-        g_devices_list_done = true;
-    }
-    if (std::strcmp(text, "stream:resume") == 0) {
-        S3PcmStreamer::SetPaused(false);
-        return;
-    }
-
-    static const char* kCm02Events[] = {
-        "cm02-event:devices-ready",
-        "cm02-event:files-ready",
-        "cm02-event:connect-failed",
-        "cm02-event:files-empty",
-        "cm02-event:devices-empty",
-        "cm02-event:playback-ready",
-        "cm02-event:stream-ready",
-        "cm02-event:connect-ok",
-    };
-    for (size_t i = 0; i < sizeof(kCm02Events) / sizeof(kCm02Events[0]); i++) {
-        if (std::strcmp(text, kCm02Events[i]) == 0) {
-            if (pkt.seq != g_pending_seq) {
-                return;
+    switch (code) {
+        case BT_LINK_STATUS_LINK_BUSY:
+            /* Lenh da duoc nhan nhung CHUA xong (scan/connect dai). */
+            g_wroom_busy = true;
+            g_wroom_busy_seq = pkt.seq;
+            g_remote_busy_since_us = g_last_rx_us;
+            return;
+        case BT_LINK_STATUS_LINK_IDLE:
+            if (pkt.seq == g_wroom_busy_seq) {
+                g_wroom_busy = false;
+                g_remote_busy_since_us = 0;
             }
-            g_pending_reply = false;
-            g_pending_command[0] = '\0';
-            const uint8_t event = static_cast<uint8_t>(i + 1);
-            if (g_cm02_event_queue != nullptr) {
-                xQueueSend(g_cm02_event_queue, &event, 0);
+            /* Forward text den web console neu co (vd. cm02-event:devices-ready
+             * tu WROOM sau lenh scan) de UI biet ket qua quet. */
+            QueueStatusText(text);
+            /* Neu la reply toi lenh dang cho (connect/scan co the tra ve
+             * LINK_IDLE thay vi COMMAND_DONE) thi xoa pending de khong block
+             * cac lenh ke tiep. */
+            if (g_pending_reply && pkt.seq == g_pending_seq) {
+                g_pending_reply = false;
+                g_pending_command[0] = '\0';
             }
             return;
-        }
+        case BT_LINK_STATUS_LINK_CONNECTED:
+            if (first_contact) {
+                /* Link local S3<->WROOM qua SoftAP AI_BOT - KHONG phai STA/
+                 * internet, khong lien quan AI server. */
+                QueueStatusText("WROOM link local OK (AP AI_BOT, khong phai internet)");
+            }
+            return;
+        case BT_LINK_STATUS_STREAM_PAUSE:
+            S3PcmStreamer::SetPaused(true);
+            return;
+        case BT_LINK_STATUS_STREAM_RESUME:
+            S3PcmStreamer::SetPaused(false);
+            return;
+        case BT_LINK_STATUS_OPUS_A2DP_READY:
+            g_opus_a2dp_ready = true;
+            return;
+        case BT_LINK_STATUS_OPUS_STATS:
+        case BT_LINK_STATUS_OPUS_START_FAILED:
+        case BT_LINK_STATUS_A2DP_STREAMING:
+            break;   /* chi hien thi tren console */
+        case BT_LINK_STATUS_A2DP_CONNECTED:
+            g_a2dp_connected = true;
+            {
+                /* WROOM kem ten thiet bi sau ' | peer=' (protocol v3, text
+                 * chi de hien thi nen thieu cung khong sao). */
+                const char* kPeerMarker = " | peer=";
+                const char* peer = std::strstr(text, kPeerMarker);
+                std::string name =
+                    peer ? std::string(peer + std::strlen(kPeerMarker)) : std::string();
+                while (!name.empty() && (name.back() == ' ' || name.back() == '\r')) {
+                    name.pop_back();
+                }
+                {
+                    std::lock_guard<std::mutex> lock(g_a2dp_name_mutex);
+                    g_a2dp_name = name;
+                }
+                /* Danh sach BLE chi chua thiet bi DA TUNG ket noi: uu tien
+                 * ten do web yeu cau (pending), neu khong co thi dung ten
+                 * WROOM bao (auto-reconnect / ket noi tu phia dien thoai). */
+                const std::string saved = ble_store::OnA2dpConnected(name);
+                if (!saved.empty()) {
+                    const std::string msg =
+                        "BLE device '" + saved + "' ket noi OK - da luu";
+                    QueueStatusText(msg.c_str());
+                }
+            }
+            break;
+        case BT_LINK_STATUS_A2DP_DISCONNECTED:
+            g_a2dp_connected = false;
+            {
+                std::lock_guard<std::mutex> lock(g_a2dp_name_mutex);
+                g_a2dp_name.clear();
+            }
+            break;
+        case BT_LINK_STATUS_COMMAND_DONE:
+            /* Chi status mang dung seq cua lenh dang cho moi la reply that.
+             * Broadcast nen (heartbeat, opus stats, a2dp) dung seq 0; truoc
+             * day chung cung xoa g_pending_reply nen mot status dinh ky lam
+             * mat retry va bao "da co phan hoi" sai. */
+            if (std::strcmp(text, "cm02-event:connect-failed") == 0) {
+                ble_store::ClearPendingConnect();
+            }
+            if (g_pending_reply && pkt.seq == g_pending_seq) {
+                g_pending_reply = false;
+                g_pending_command[0] = '\0';
+            }
+            break;
+        case BT_LINK_STATUS_INFO:
+        default:
+            break;
     }
-
-    if (std::strncmp(text, "da nhan lenh: channel ", 22) == 0) {
-        return;
-    }
-
-    g_pending_reply = false;
     QueueStatusText(text);
 }
 
@@ -285,41 +314,18 @@ void OnWifiEvent(void*, esp_event_base_t base, int32_t id, void*) {
     }
 }
 
+/* SoftAP do WifiStation tao (chu so huu duy nhat cua esp_wifi). Ham nay chi
+ * con la lop dat ten cho tham so AP cua link: SSID/password/kenh/client lay
+ * tu protocol header, khong con goi esp_wifi_set_mode/set_config o day. */
 bool StartAccessPoint() {
-    if (g_ap_netif == nullptr) {
-        g_ap_netif = esp_netif_create_default_wifi_ap();
-        if (g_ap_netif == nullptr) {
-            ESP_LOGE(TAG, "khong tao duoc AP netif");
-            return false;
-        }
-    }
-
-    esp_err_t err = esp_wifi_set_mode(WIFI_MODE_APSTA);
-    if (err != ESP_OK) {
-        ESP_LOGE(TAG, "esp_wifi_set_mode(APSTA): %s", esp_err_to_name(err));
+    if (!WifiStation::GetInstance().StartSoftAp(
+            BT_LINK_AP_SSID, BT_LINK_AP_PASSWORD, BT_LINK_AP_CHANNEL,
+            BT_LINK_AP_MAX_CLIENTS)) {
         return false;
     }
-
-    wifi_config_t config{};
-    std::snprintf(reinterpret_cast<char*>(config.ap.ssid),
-                  sizeof(config.ap.ssid), "%s", BT_LINK_AP_SSID);
-    std::snprintf(reinterpret_cast<char*>(config.ap.password),
-                  sizeof(config.ap.password), "%s", BT_LINK_AP_PASSWORD);
-    config.ap.ssid_len = std::strlen(BT_LINK_AP_SSID);
-    config.ap.channel = 1;
-    config.ap.max_connection = 1;
-    config.ap.authmode = WIFI_AUTH_WPA2_PSK;
-    /* Tat PMF: capable=true khien AP gui SA Query dinh ky (802.11w). WROOM
-     * vua stream A2DP vua decode Opus/WiFi -> doi khi miss 6 response ->
-     * AP disassoc (reason 209 SA_QUERY_TIMEOUT) -> TCP rot, A2DP re.
-     * Link point-to-point nay khong can protected management frames. */
-    config.ap.pmf_cfg.capable = false;
-    config.ap.pmf_cfg.required = false;
-    err = esp_wifi_set_config(WIFI_IF_AP, &config);
-    if (err != ESP_OK) {
-        ESP_LOGE(TAG, "esp_wifi_set_config(AP): %s", esp_err_to_name(err));
-        return false;
-    }
+    /* Set ngay de BtLinkServerTask khong goi lai StartSoftAp() truoc khi
+     * event AP_START den (race gay restart AP). */
+    g_ap_started = true;
     ESP_LOGI(TAG, "SoftAP SSID=%s; TCP port=%u", BT_LINK_AP_SSID,
              static_cast<unsigned>(BT_LINK_TCP_PORT));
     return true;
@@ -369,7 +375,7 @@ void BtLinkServerTask(void*) {
     g_ready = true;
     ESP_LOGI(TAG, "TCP server san sang tai %s:%u", BT_LINK_AP_IP,
              static_cast<unsigned>(BT_LINK_TCP_PORT));
-    UartConsole::Notify("[BT] AP S3 AI_BOT san sang; TCP port 3333");
+    web_console::Notify("[BT] AP S3 AI_BOT san sang; TCP port 3333, web http://192.168.4.1");
 
     /* KHONG dung select() cho listener/client: tren lwIP cua ESP-IDF, khi
      * packet TCP den dung luc mot task dang nam trong select(), danh sach
@@ -443,6 +449,8 @@ void BtLinkServerTask(void*) {
             udp_peer.sin_port = htons(BT_LINK_UDP_PORT);
             std::memcpy(&g_udp_peer, &udp_peer, sizeof(udp_peer));
             g_udp_ready = true;
+            /* Phien UDP moi: WROOM chua co baseline seq -> bat dau tu 0. */
+            g_udp_seq.store(0, std::memory_order_relaxed);
         }
         g_heard_wroom = false;
         int64_t last_packet_us = esp_timer_get_time();
@@ -452,8 +460,17 @@ void BtLinkServerTask(void*) {
         bt_link_packet_t pkt{};
         size_t received = 0;
         while (true) {
-            if (esp_timer_get_time() - last_packet_us > 15 * 1000 * 1000) {
-                ESP_LOGW(TAG, "WROOM heartbeat timeout; closing stale TCP session");
+            const int64_t now = esp_timer_get_time();
+            const int64_t busy_since_us =
+                g_remote_busy_since_us.load(std::memory_order_relaxed);
+            const bool remote_busy = g_wroom_busy && busy_since_us > 0;
+            const bool busy_timeout =
+                remote_busy && now - busy_since_us > kRemoteBusyTimeoutUs;
+            const bool heartbeat_timeout =
+                !remote_busy && now - last_packet_us > 15 * 1000 * 1000;
+            if (busy_timeout || heartbeat_timeout) {
+                ESP_LOGW(TAG, "WROOM %s timeout; closing stale TCP session",
+                         busy_timeout ? "command-busy" : "heartbeat");
                 break;
             }
             int ret = recv(client, reinterpret_cast<uint8_t*>(&pkt) + received,
@@ -511,6 +528,9 @@ void BtLinkServerTask(void*) {
         CloseClientSocket();
         g_heard_wroom = false;
         g_wroom_busy = false;
+        /* UDP peer gio la stale: OPUS_DATA se bay vao IP chet cho toi khi
+         * WROOM reconnect (accept() set lai g_udp_peer). Chan som hon. */
+        g_udp_ready = false;
         ESP_LOGW(TAG, "WROOM TCP disconnected (stack HWM=%u byte)",
                  static_cast<unsigned>(uxTaskGetStackHighWaterMark(nullptr)));
     }
@@ -527,7 +547,7 @@ void BtLinkTask(void*) {
         }
 
         while (xQueueReceive(g_rx_queue, status, 0) == pdTRUE) {
-            UartConsole::Notify(std::string("[WROOM] ") + status);
+            web_console::Wroom(status);
         }
 
         if (xQueueReceive(g_tx_queue, command, 0) == pdTRUE) {
@@ -545,20 +565,25 @@ void BtLinkTask(void*) {
         }
 
         const int64_t now = esp_timer_get_time();
-        if (g_wroom_busy && now - g_remote_busy_since_us > kRemoteBusyTimeoutUs) {
+        if (g_wroom_busy &&
+            now - g_remote_busy_since_us.load(std::memory_order_relaxed) >
+                kRemoteBusyTimeoutUs) {
             g_wroom_busy = false;
             g_remote_busy_since_us = 0;
         }
-        if (g_pending_reply && g_pending_command[0] != '\0' &&
+        const bool remote_processing_command =
+            g_wroom_busy && g_wroom_busy_seq == g_pending_seq;
+        if (g_pending_reply && !remote_processing_command &&
+            g_pending_command[0] != '\0' &&
             now - g_last_command_tx_us >= kCommandRetryGapMs * 1000 &&
-            now - g_pending_us < kCommandRetryWindowUs) {
+            now - g_pending_us < g_pending_timeout_us) {
             g_last_command_tx_us = now;
             SendPacket(BT_LINK_MSG_COMMAND, g_pending_seq, g_pending_command);
         }
         if (g_pending_reply && now - g_pending_us > g_pending_timeout_us) {
             g_pending_reply = false;
             g_pending_command[0] = '\0';
-            UartConsole::Notify("[WROOM] khong nhan duoc phan hoi TCP - kiem tra WROOM/AP AI_BOT");
+            web_console::Notify("[WROOM] khong nhan duoc phan hoi TCP - kiem tra WROOM/AP AI_BOT");
         }
         vTaskDelay(pdMS_TO_TICKS(50));
     }
@@ -572,10 +597,9 @@ void BtLink::Start() {
     }
     g_tx_queue = xQueueCreate(kQueueLen, BT_LINK_TEXT_LEN);
     g_rx_queue = xQueueCreate(kStatusQueueLen, BT_LINK_TEXT_LEN);
-    g_cm02_event_queue = xQueueCreate(4, sizeof(uint8_t));
     g_socket_mutex = xSemaphoreCreateMutex();
     if (g_tx_queue == nullptr || g_rx_queue == nullptr ||
-        g_cm02_event_queue == nullptr || g_socket_mutex == nullptr) {
+        g_socket_mutex == nullptr) {
         ESP_LOGE(TAG, "failed to create link queues/mutex");
         return;
     }
@@ -596,6 +620,15 @@ void BtLink::Start() {
         vTaskDelete(g_task);
         g_task = nullptr;
     }
+
+    /* Neu WiFi STA da start truoc khi handler dang ky (race do goi
+     * BtLink::Start() sau board.StartNetwork()), event STA_START da lo
+     * -> tu set g_wifi_started de BtLinkServerTask start AP ngay. */
+    wifi_mode_t mode = WIFI_MODE_NULL;
+    if (esp_wifi_get_mode(&mode) == ESP_OK && (mode & WIFI_MODE_STA) != 0) {
+        g_wifi_started = true;
+        ESP_LOGI(TAG, "Wi-Fi STA da san sang; san sang bat AP AI_BOT");
+    }
 }
 
 bool BtLink::SendPcmPacket(uint8_t type, const void* data, size_t length) {
@@ -606,18 +639,27 @@ bool BtLink::SendPcmPacket(uint8_t type, const void* data, size_t length) {
         return false;
     }
 
-    /* OPUS_DATA -> UDP raw frame khi da biet IP WROOM: datagram nguyen tu,
+    /* OPUS_DATA -> UDP datagram khi da biet IP WROOM: datagram nguyen tu,
      * khong window/ACK/retransmit/desync nhu TCP fixed-record - dung cho
      * audio real-time tren radio chung WiFi+BT (TCP qua it byte/giay).
+     * Datagram = [seq u16 LE][Opus frame]: WROOM phat hien mat goi va chen
+     * PLC cho 1..5 frame thieu. seq tang cho MOI frame (ke ca khi sendto
+     * loi) de mot datagram bi drop hien ra dung la 1 gap.
      * Khong can socket mutex (peer addr on dinh sau accept); EAGAIN thi bo
      * frame - mat 1 frame 20ms tot hon stall ca stream. */
     if (type == BT_LINK_MSG_OPUS_DATA && g_udp_ready && g_udp_socket >= 0 &&
         length > 0) {
+        uint8_t datagram[BT_LINK_UDP_MAX_LEN];
+        const uint16_t seq = g_udp_seq.fetch_add(1, std::memory_order_relaxed);
+        datagram[0] = static_cast<uint8_t>(seq & 0xFF);
+        datagram[1] = static_cast<uint8_t>((seq >> 8) & 0xFF);
+        std::memcpy(datagram + BT_LINK_UDP_SEQ_LEN, data, length);
+        const int total = static_cast<int>(length) + BT_LINK_UDP_SEQ_LEN;
         static int s_udp_drops = 0;
-        const int uret = sendto(g_udp_socket, data, length, MSG_DONTWAIT,
+        const int uret = sendto(g_udp_socket, datagram, total, MSG_DONTWAIT,
                                  reinterpret_cast<const sockaddr*>(&g_udp_peer),
                                  sizeof(g_udp_peer));
-        if (uret == static_cast<int>(length)) {
+        if (uret == total) {
             return true;
         }
         if (uret < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
@@ -629,6 +671,11 @@ bool BtLink::SendPcmPacket(uint8_t type, const void* data, size_t length) {
         }
         ESP_LOGW(TAG, "OPUS_DATA UDP send loi: ret=%d errno=%d", uret, errno);
         return false;
+    }
+
+    /* OPUS_START mo phien stream moi: WROOM dat lai baseline seq ve 0. */
+    if (type == BT_LINK_MSG_OPUS_START) {
+        g_udp_seq.store(0, std::memory_order_relaxed);
     }
 
     bt_link_packet_t pkt{};
@@ -663,10 +710,32 @@ bool BtLink::SendPcmPacket(uint8_t type, const void* data, size_t length) {
         (type == BT_LINK_MSG_OPUS_DATA
              ? SendOpusDataNb(socket, pkt)
              : SendAll(socket, &pkt, sizeof(pkt)));
+    if (!sent && socket >= 0 && g_client_socket == socket) {
+        /* Socket chet (WROOM disconnect dot ngot): dong NGAY trong khi
+         * con giu mutex, nhung CHI KHI g_client_socket van la socket nay
+         * (neu WROOM da reconnect, g_client_socket la socket moi -> khong
+         * dong nham). Task khac thay g_client_socket=-1 -> fail nhanh. */
+        shutdown(socket, SHUT_RDWR);
+        close(socket);
+        g_client_socket = -1;
+        g_udp_ready = false;
+        g_heard_wroom = false;
+        g_wroom_busy = false;
+        ESP_LOGW(TAG, "Socket chet, da dong (type=%u)",
+                 static_cast<unsigned>(type));
+    }
     xSemaphoreGive(g_socket_mutex);
-    if (!sent) {
-        ESP_LOGW(TAG, "Packet send failed (type=%u, length=%u, errno=%d)",
-                 static_cast<unsigned>(type), static_cast<unsigned>(length), errno);
+    static int s_send_fail_count = 0;
+    if (sent) {
+        s_send_fail_count = 0;
+    } else if (socket >= 0) {
+        /* Chi coi la loi khi DA co peer luc gui. Luc chua co WROOM (boot,
+         * OPUS_START som tu AudioService) thi khong co gi de gui -> im lang. */
+        if (++s_send_fail_count % 50 == 1) {
+            ESP_LOGW(TAG, "Packet send failed (type=%u, length=%u, errno=%d, count=%d)",
+                     static_cast<unsigned>(type), static_cast<unsigned>(length), errno,
+                     s_send_fail_count);
+        }
     }
     return sent;
 }
@@ -679,51 +748,6 @@ bool BtLink::SendCommand(const std::string& command) {
     char item[BT_LINK_TEXT_LEN];
     CopyText(item, sizeof(item), command.c_str());
     return xQueueSend(g_tx_queue, item, 0) == pdTRUE;
-}
-
-void BtLink::ClearCm02Events() {
-    if (g_cm02_event_queue == nullptr) {
-        return;
-    }
-    uint8_t event;
-    while (xQueueReceive(g_cm02_event_queue, &event, 0) == pdTRUE) {
-    }
-}
-
-bool BtLink::WaitForCm02Event(Cm02Event* event, uint32_t timeout_ms) {
-    if (event == nullptr || g_cm02_event_queue == nullptr) {
-        return false;
-    }
-    /* Cho theo lat 500 ms de abort som khi TCP toi WROOM roi: khong the
-     * co reply/event nao nua, khoi cho het timeout. */
-    const int64_t deadline = esp_timer_get_time() +
-                             static_cast<int64_t>(timeout_ms) * 1000;
-    while (true) {
-        if (g_client_socket < 0) {
-            return false;
-        }
-        const int64_t remain_us = deadline - esp_timer_get_time();
-        if (remain_us <= 0) {
-            return false;
-        }
-        const uint32_t slice_ms = static_cast<uint32_t>(
-            std::min<int64_t>(remain_us / 1000, 500));
-        uint8_t value = 0;
-        if (xQueueReceive(g_cm02_event_queue, &value,
-                          pdMS_TO_TICKS(slice_ms)) != pdTRUE) {
-            continue;
-        }
-        if (value < static_cast<uint8_t>(Cm02Event::DevicesReady) ||
-            value > static_cast<uint8_t>(Cm02Event::ConnectOk)) {
-            return false;
-        }
-        *event = static_cast<Cm02Event>(value);
-        return true;
-    }
-}
-
-void BtLink::SetCm02WorkflowActive(bool active) {
-    g_cm02_workflow_active = active;
 }
 
 bool BtLink::IsReady() {
@@ -750,25 +774,9 @@ bool BtLink::A2dpConnected() {
     return g_a2dp_connected;
 }
 
-void BtLink::ResetDevicesListDone() {
-    g_devices_list_done = false;
-}
-
-/* Cho WROOM in xong device list (dong trailer). Abort som khi TCP roi:
- * socket chet thi khong the co packet nao nua. Tra false khi timeout. */
-bool BtLink::WaitDevicesList(uint32_t timeout_ms) {
-    const int64_t deadline = esp_timer_get_time() +
-                             static_cast<int64_t>(timeout_ms) * 1000;
-    while (esp_timer_get_time() < deadline) {
-        if (!WroomTcpConnected()) {
-            return false;
-        }
-        if (g_devices_list_done) {
-            return true;
-        }
-        vTaskDelay(pdMS_TO_TICKS(100));
-    }
-    return false;
+std::string BtLink::A2dpName() {
+    std::lock_guard<std::mutex> lock(g_a2dp_name_mutex);
+    return g_a2dp_name;
 }
 
 uint32_t BtLink::ConnectionEpoch() {
