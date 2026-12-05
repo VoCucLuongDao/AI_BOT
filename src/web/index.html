@@ -307,6 +307,11 @@ let bleScanTimer = null;
 let wroomMp3TestActive = false;
 let wroomMp3TestTimer = null;
 let wroomDisconnectPending = false;
+let wroomDisconnectTimer = null;
+/* Ten thiet bi BLE dang cho A2DP ket noi. Trong thoi gian nay nut cua
+ * dung dong do hien "Dang ket noi..." va cac nut Connect khac bi khoa.
+ * Rong = khong cho ket noi. */
+let bleConnectPendingName = '';
 const seenLines = new Set();
 let lastWifiSig = '';
 let lastBleSig = '';
@@ -317,17 +322,33 @@ let micSamples = [];
 let micSignalRequestPending = false;
 let vizData = [];
 
-async function api(url, method = 'GET', body = null) {
+/* fetch co timeout: neu S3 httpd dang ban (vd dang cho WROOM tra loi tren
+ * TCP) thi fetch mac dinh co the treo rat lau -> cac co "dang cho" o UI
+ * (nut Disconnect/Connect bi khoa) khong bao gio duoc mo lai. */
+async function api(url, method = 'GET', body = null, timeoutMs = 15000) {
   const opts = { method, headers: {} };
   if (body !== null) {
     opts.headers['Content-Type'] = 'application/json';
     opts.body = JSON.stringify(body);
   }
+  let ctrl = null;
+  let timer = null;
+  if (timeoutMs > 0 && typeof AbortController !== 'undefined') {
+    ctrl = new AbortController();
+    opts.signal = ctrl.signal;
+    timer = setTimeout(() => ctrl.abort(), timeoutMs);
+  }
   try {
     const r = await fetch(url, opts);
     return await r.json();
   } catch (e) {
-    return { ok: false, error: e.message || 'network error' };
+    return {
+      ok: false,
+      error: (e && e.name === 'AbortError')
+        ? 'timeout' : ((e && e.message) || 'network error')
+    };
+  } finally {
+    if (timer !== null) clearTimeout(timer);
   }
 }
 
@@ -816,19 +837,26 @@ function renderBleScan() {
     st.textContent = (dev.tag ? dev.tag + ' \u00b7 ' : '') + dev.rssi + 'dBm';
 
     const btn = document.createElement('button');
+    const connecting = !!bleConnectPendingName && bleConnectPendingName === dev.name;
     if (isConnected) {
       btn.textContent = 'Disconnect';
       btn.className = 'danger';
       btn.addEventListener('click', e => { e.stopPropagation(); bledisconnect(); });
+    } else if (connecting) {
+      btn.textContent = 'Dang ket noi...';
+      btn.className = 'primary';
+      btn.disabled = true;
     } else {
       btn.textContent = 'Connect';
       btn.className = 'primary';
-      btn.disabled = wroomDisconnectPending;
+      btn.disabled = wroomDisconnectPending || !!bleConnectPendingName;
       btn.addEventListener('click', e => {
         e.stopPropagation();
         /* Uu tien so thu tu WROOM vua in ra (on dinh hon ten); ten chi de
          * luu vao danh sach khi A2DP ket noi thanh cong. */
-        if (!wroomDisconnectPending) bleconnect(dev.name, dev.arg, btn);
+        if (!wroomDisconnectPending && !bleConnectPendingName) {
+          bleconnect(dev.name, dev.arg);
+        }
       });
     }
 
@@ -849,18 +877,25 @@ function buildBleSavedRow(name, isConnected) {
   nm.textContent = name;
 
   const btn = document.createElement('button');
+  const connecting = !!bleConnectPendingName && bleConnectPendingName === name;
   if (isConnected) {
     btn.textContent = 'Disconnect';
     btn.className = 'danger';
     btn.addEventListener('click', e => { e.stopPropagation(); bledisconnect(); });
+  } else if (connecting) {
+    btn.textContent = 'Dang ket noi...';
+    btn.className = 'primary';
+    btn.disabled = true;
   } else {
     btn.textContent = 'Connect';
     btn.className = 'primary';
-    btn.disabled = wroomDisconnectPending;
+    btn.disabled = wroomDisconnectPending || !!bleConnectPendingName;
     btn.addEventListener('click', e => {
       e.stopPropagation();
       /* Khong mat khau: WROOM do ten. */
-      if (!wroomDisconnectPending) bleconnect(name, name, btn);
+      if (!wroomDisconnectPending && !bleConnectPendingName) {
+        bleconnect(name, name);
+      }
     });
   }
 
@@ -899,20 +934,93 @@ function renderBleSaved(bleState) {
   });
 }
 
-async function bleconnect(name, arg, btn) {
-  const oldText = btn ? btn.textContent : '';
-  if (btn) { btn.disabled = true; btn.textContent = 'Dang ket noi...'; }
+/* Ket noi A2DP toi thiet bi `name`.
+ * Backend chi gui lenh "connect" sang WROOM roi tra ok NGAY, nen khong duoc
+ * reset nut theo phan hoi HTTP: phai cho den khi /api/state bao A2DP da ket
+ * noi, hoac WROOM bao that bai (ble.pending=false), hoac het thoi gian. */
+const BLE_CONNECT_TIMEOUT_MS = 40000;
+
+async function bleconnect(name, arg) {
+  if (!name || bleConnectPendingName || wroomDisconnectPending) return;
+  bleConnectPendingName = name;
   activeBleName = name;
+  renderBleSaved();
+  renderBleScan();
+
+  const started = Date.now();
   const res = await api('/api/ble/connect', 'POST', { name, arg: arg || name });
-  if (btn) { btn.disabled = false; btn.textContent = oldText; }
   if (!res.ok) {
+    bleConnectPendingName = '';
     activeBleName = '';
-    alert(res.error || 'Khong ket noi duoc BT');
-    refresh();
+    if (res.error === 'timeout') {
+      /* Khong dung alert: modal chan toan bo UI khi link dang chet. */
+      appendLine({
+        ts: Date.now(), r: 'sys',
+        t: 'WROOM: khong phan hoi lenh Connect (timeout).'
+      });
+    } else {
+      alert(res.error || 'Khong ket noi duoc BT');
+    }
+    await refresh();
     return;
   }
-  setBleView('saved');
-  refresh();
+
+  let connected = false;
+  const deadline = started + BLE_CONNECT_TIMEOUT_MS;
+  while (bleConnectPendingName && Date.now() < deadline) {
+    await new Promise(resolve => setTimeout(resolve, 700));
+    const st = await api('/api/state');
+    if (!st || !(st.ok || st.device_state)) continue;
+    updateState(st);
+    /* Chi co mot link A2DP: A2DP bat len sau lenh connect = ket noi thanh
+     * cong (ten WROOM bao co the khac ten luu trong list). */
+    connected = !!(st.bt && st.bt.a2dp);
+    if (connected) break;
+    /* WROOM da bao connect-failed (pending=false). Cho 2 s phong truong hop
+     * A2DP_CONNECTED den ngay sau lenh. */
+    if (!(st.ble && st.ble.pending) && Date.now() - started > 2000) break;
+  }
+  bleConnectPendingName = '';
+  if (lastState) updateState(lastState);
+  if (!connected) {
+    const st = lastState;
+    connected = !!(st && st.bt && st.bt.a2dp);
+  }
+  if (connected) {
+    setBleView('saved');
+    appendLine({ ts: Date.now(), r: 'sys', t: 'BLE: da ket noi ' + name + '.' });
+  } else {
+    activeBleName = '';
+    appendLine({
+      ts: Date.now(), r: 'sys',
+      t: 'BLE: khong ket noi duoc ' + name + ' (qua thoi gian hoac WROOM bao loi).'
+    });
+  }
+  await refresh();
+}
+
+/* Bat/tat co "dang ngat A2DP". Co nay khoa cac nut Connect de khong gui
+ * lenh chong lenh. LUON co watchdog: neu WROOM khong tra loi (loa da tat
+ * nguon, TCP nghen) hoac fetch treo, co phai tu mo sau 12 s - truoc day
+ * co ket true vinh vien nen nut Connect bi lam mo va khong bam lai duoc. */
+function setWroomDisconnectPending(v) {
+  wroomDisconnectPending = !!v;
+  if (wroomDisconnectTimer !== null) {
+    clearTimeout(wroomDisconnectTimer);
+    wroomDisconnectTimer = null;
+  }
+  if (!wroomDisconnectPending) return;
+  wroomDisconnectTimer = setTimeout(() => {
+    wroomDisconnectTimer = null;
+    if (!wroomDisconnectPending) return;
+    wroomDisconnectPending = false;
+    if (lastState) updateState(lastState);
+    appendLine({
+      ts: Date.now(), r: 'sys',
+      t: 'WROOM: khong xac nhan Disconnect sau 12 s; da mo lai nut Connect.'
+    });
+    refresh();
+  }, 12000);
 }
 
 /* Ngat A2DP: khoa nut ngay (wroomDisconnectPending) roi cho /api/state bao
@@ -920,13 +1028,20 @@ async function bleconnect(name, arg, btn) {
 async function bledisconnect() {
   if (wroomDisconnectPending) return;
   activeBleName = '';
-  wroomDisconnectPending = true;
+  setWroomDisconnectPending(true);
   if (lastState) updateState(lastState);
 
   const res = await api('/api/ble/disconnect', 'POST', {});
   if (!res.ok) {
-    wroomDisconnectPending = false;
-    alert(res.error || 'Khong ngat duoc ket noi BT');
+    setWroomDisconnectPending(false);
+    if (res.error === 'timeout') {
+      appendLine({
+        ts: Date.now(), r: 'sys',
+        t: 'WROOM: khong phan hoi lenh Disconnect (timeout); da mo lai nut Connect.'
+      });
+    } else {
+      alert(res.error || 'Khong ngat duoc ket noi BT');
+    }
     await refresh();
     return;
   }
@@ -937,14 +1052,9 @@ async function bledisconnect() {
     const st = await api('/api/state');
     if (st && (st.ok || st.device_state)) updateState(st);
   }
-  if (wroomDisconnectPending) {
-    wroomDisconnectPending = false;
-    appendLine({
-      ts: Date.now(),
-      r: 'sys',
-      t: 'WROOM: chua xac nhan Disconnect; dang tai lai trang thai.'
-    });
-  }
+  /* Du WROOM im lang hay a2dp van bao true, luon mo khoa nut. */
+  setWroomDisconnectPending(false);
+  if (lastState) updateState(lastState);
   await refresh();
 }
 
@@ -1101,7 +1211,7 @@ async function pollMicSignal() {
 function updateState(st) {
   if (!st) return;
   if (wroomDisconnectPending && st.bt && !st.bt.a2dp) {
-    wroomDisconnectPending = false;
+    setWroomDisconnectPending(false);
   }
   lastState = st;
 
@@ -1206,11 +1316,14 @@ function updateState(st) {
 
   /* ----- BLE: saved list + pending + thiet bi dang phat ----- */
   if (st.ble) {
+    const pendingName = bleConnectPendingName || '';
     $('ble-pending').textContent = wroomDisconnectPending
       ? 'Dang ngat ket noi...'
-      : (st.ble.pending ? 'Dang ket noi...' : '');
+      : (pendingName ? ('Dang ket noi ' + pendingName + '...')
+        : (st.ble.pending ? 'Dang ket noi...' : ''));
     const bleSig = JSON.stringify([
-      st.ble.saved, wroomConnected, bleConnectedName(), st.ble.pending
+      st.ble.saved, wroomConnected, bleConnectedName(), st.ble.pending,
+      pendingName, wroomDisconnectPending
     ]);
     if (bleSig !== lastBleSig) {
       lastBleSig = bleSig;

@@ -373,10 +373,13 @@ esp_err_t HandleMicTest(httpd_req_t* req) {
     if (!app.SetMicTestEnabled(enable)) {
         return SendError(req, 409, "AI conversation is active; wait before testing the mic");
     }
-    if (enable && !micWasEnabled) {
-        web_console::Notify("Microphone enabled");
-    } else if (!enable && micWasEnabled) {
-        web_console::Notify("Microphone disabled");
+    if (enable) {
+        if (!micWasEnabled) {
+            web_console::Notify("Microphone enabled");
+        }
+    } else {
+        /* Giu mic bat sau khi test de wake word van hoat dong. */
+        web_console::Notify("Mic test stopped (microphone van bat)");
     }
 
     cJSON* root = cJSON_CreateObject();
@@ -734,8 +737,11 @@ esp_err_t HandleWroom(httpd_req_t* req) {
     }
     if (Lower(cmd) == "test-mp3") {
         auto& app = Application::GetInstance();
+        /* Chi dung mic test (neu dang chay); KHONG tat mic - neu tat thi
+         * sau khi test loa nguoi dung khong con danh thuc duoc AI bang
+         * giong noi. Mic o idle chi chay wake word, khong stream sang WROOM
+         * nen khong xung dot voi MP3 test. */
         app.SetMicTestEnabled(false);
-        app.SetMicEnabled(false);
     }
     if (S3PcmStreamer::IsActive()) {
         const std::string lower = Lower(cmd);
@@ -882,12 +888,39 @@ esp_err_t HandleReboot(httpd_req_t* req) {
     return SendJson(req, root);
 }
 
+/* ETag cua trang nhung: FNV-1a tren toan bo index.html, tinh 1 lan.
+ * Browser revalidate bang If-None-Match: sau khi nap firmware moi hash doi
+ * -> tai trang moi; khong doi -> 304 (khong ton RAM/CPU). Truoc day
+ * 'immutable, max-age=86400' lam browser giu UI cu ca ngay sau khi nap ban
+ * sua loi moi - nguoi dung tuong la chua duoc sua. */
+uint32_t IndexEtagHash() {
+    static uint32_t hash = 0;
+    if (hash == 0) {
+        uint32_t h = 2166136261u;
+        const uint8_t* p = index_html_start;
+        const size_t n = static_cast<size_t>(index_html_end - index_html_start);
+        for (size_t i = 0; i < n; ++i) {
+            h ^= p[i];
+            h *= 16777619u;
+        }
+        hash = (h != 0) ? h : 1u;
+    }
+    return hash;
+}
+
 esp_err_t HandleIndex(httpd_req_t* req) {
     if (GuardApOnly(req) != ESP_OK) return ESP_OK;
+    char etag[16];
+    snprintf(etag, sizeof(etag), "\"%08x\"", (unsigned)IndexEtagHash());
+    httpd_resp_set_hdr(req, "ETag", etag);
+    httpd_resp_set_hdr(req, "Cache-Control", "no-cache");
+    char inm[32];
+    if (httpd_req_get_hdr_value_str(req, "If-None-Match", inm, sizeof(inm)) == ESP_OK &&
+        std::strcmp(inm, etag) == 0) {
+        httpd_resp_set_status(req, "304 Not Modified");
+        return httpd_resp_send(req, nullptr, 0);
+    }
     httpd_resp_set_type(req, "text/html");
-    /* index.html nhung san trong firmware, khong thay doi giua cac lan reboot
-     * -> cho phep browser cache de trang tai nhanh hon sau lan dau tien. */
-    httpd_resp_set_hdr(req, "Cache-Control", "public, max-age=86400, immutable");
     return httpd_resp_send(req,
         reinterpret_cast<const char*>(index_html_start),
         index_html_end - index_html_start);

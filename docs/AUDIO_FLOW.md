@@ -43,6 +43,7 @@ flowchart LR
 | playback queue | tối đa 2 task PCM | `MAX_PLAYBACK_TASKS_IN_QUEUE` |
 | AEC | **tắt** (`aec_mode_ = kAecOff`) | `sdkconfig.defaults` |
 | Wake word | AFE wakenet, gửi kèm dữ liệu lên server | `CONFIG_USE_AFE_WAKE_WORD`, `CONFIG_SEND_WAKE_WORD_DATA` |
+| Từ đánh thức đang dùng | **"Sofia"** — model `wn9_sophia_tts` (`CONFIG_SR_WN_WN9_SOPHIA_TTS`) | `sdkconfig.defaults` (chọn lúc **compile**) |
 
 ---
 
@@ -56,6 +57,20 @@ Thiết bị ở `kDeviceStateIdle`, `EnableWakeWordDetection(true)` +
   `AfeWakeWord::AudioDetectionTask()` → callback `on_wake_word_detected` →
   `xEventGroupSetBits(MAIN_EVENT_WAKE_WORD_DETECTED)`.
 - `main_event_loop` gọi `Application::OnWakeWordDetected()`.
+
+Từ đánh thức là **"Sofia"** (`CONFIG_SR_WN_WN9_SOPHIA_TTS=y`, model
+`wn9_sophia_tts`, metadata ghi `Sophia`). Model được chọn **lúc compile**:
+đổi `sdkconfig.defaults` thì phải xoá `sdkconfig.esp32-s3-n16r8-idf` và build
+lại toàn bộ. Sau khi boot, log `AfeWakeWord` in ra đúng câu cần nói:
+
+```
+Wake word can noi: 'Sophia'
+AFE: input='M' model='wn9_sophia_tts' wakenet=1 ns=1 vad=0 agc=1(...)
+Audio detection task started, feed size: ...
+```
+
+Wake word chỉ chạy khi **mic bật** (`Bat mic`) và state là `idle` (hoặc
+`speaking` với AFE). Dừng "Test mic" **không** tắt mic nữa.
 
 Hai đường vào khác:
 - **Nhấn nút BOOT** → `ToggleChatState()` → `StartListening()`.
@@ -315,6 +330,9 @@ sequenceDiagram
 | Bật AEC trên thiết bị | `CONFIG_USE_DEVICE_AEC=y` + codec phải có kênh reference (board này **không có**) |
 | Bật VAD phía server | `CONFIG_USE_SERVER_AEC=y`, timestamp sẽ được đính vào packet v2 |
 | Nghe/xuống 16 kHz | đổi `AUDIO_INPUT/OUTPUT_SAMPLE_RATE` = 16000 (bớt resample) |
+| Tăng khả năng bắt âm xa (mic INMP441) | `input_gain_` trong `SelectableAudioCodec` (dB, mặc định **15**) và ngưỡng noise gate `kNgOpen`/`kNgClose`/`kNgFloor` cùng file; có soft limiter chống méo khi gần mic |
+| Loa Bluetooth (WROOM) to hơn | `A2DP_OUTPUT_BOOST_PCT` trong `bt_a2dp.c` (mặc định **200** = +6 dB, kèm peak limiter) và `VOLUME_DEFAULT_PCT` = **100** |
+| Loa I2S nội bộ (MAX98357) to hơn | `output_volume_` (0-100) hoặc MCP `self.audio_speaker.set_volume` |
 | Tăng buffer chống mạng chậm | `MAX_SEND_PACKETS_IN_QUEUE`, `MAX_DECODE_PACKETS_IN_QUEUE` |
 | Đổi độ nhạy VAD | `AfeAudioProcessor::Initialize()`: `vad_mode`, `vad_min_noise_ms` |
 | Tắt NS cho nhẹ CPU | `afe_config->ns_init = false` |

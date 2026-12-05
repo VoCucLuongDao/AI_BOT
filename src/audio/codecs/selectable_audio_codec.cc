@@ -74,8 +74,12 @@ SelectableAudioCodec::SelectableAudioCodec(int input_sample_rate,
     input_sample_rate_ = input_sample_rate;
     output_sample_rate_ = output_sample_rate;
     pins_ = pins;
-    input_gain_ = 6.0f;    /* x2: 6 dB - tang cuong mic INMP441 */
-    output_volume_ = 70;
+    /* INMP441 nho, lai bi band-pass + noise gate nen tieng noi xa rat yeu.
+     * 15 dB (~x5.6) de bat duoc giong o xa hon; noise gate ben duoi duoc
+     * ha nguong tuong ung de khong ne mat tieng nho. Clip counter trong
+     * Read() se canh bao neu gain qua nong (xem log "Mic clip"). */
+    input_gain_ = 15.0f;   /* ~+15 dB (~x5.6) - tang kha nang bat am xa */
+    output_volume_ = 100;  /* loa I2S noi bo: toi da (WROOM co gain rieng) */
 
     Settings settings("audio", false);
     input_type_ = static_cast<AudioInputType>(
@@ -502,7 +506,7 @@ void SelectableAudioCodec::SyncTxLocked() {
     }
 }
 
-/* input_gain_ tinh theo dB -> he so tuyen tinh (mac dinh 12 dB ~ 4x). */
+/* input_gain_ tinh theo dB -> he so tuyen tinh (mac dinh 15 dB ~ 5.6x). */
 float SelectableAudioCodec::LinearInputGain() const {
     return std::pow(10.0f, input_gain_ / 20.0f);
 }
@@ -511,13 +515,17 @@ float SelectableAudioCodec::LinearInputGain() const {
 
 /* Noise gate mic (fs=24 kHz, bien do 16-bit SAU band-pass + gain):
  * envelope follower co hysteresis - tieng dong duoi nguong bi ne xuong
- * san ~-34 dB, tieng noi di qua nguyen ven. Nguong de tune: NG_OPEN cao
+ * san, tieng noi di qua nguyen ven. Nguong de tune: NG_OPEN cao
  * = chat hon (co the an dau am nho), NG_FLOOR thap = mut gan nhu tuyet
  * doi. He so per-sample: attack ~2 ms, release ~80 ms; gain muot nhanh
- * khi mo, cham khi dong de khong cat duoi tu. */
-static constexpr float kNgOpen      = 350.0f;   /* envelope > nay -> mo cong */
-static constexpr float kNgClose     = 150.0f;   /* envelope < nay -> dong */
-static constexpr float kNgFloor     = 0.02f;    /* gain khi dong (~-34 dB) */
+ * khi mo, cham khi dong de khong cat duoi tu.
+ *
+ * Luu y: envelope tinh SAU gain (x5.6 o tren), nen nguong tuyet doi nay
+ * tuong ung bien do raw nho hon truoc ~2.8x -> bat duoc giong xa hon.
+ * Ha them open/close + nang floor de tieng noi nho khong bi ne mat. */
+static constexpr float kNgOpen      = 300.0f;   /* envelope > nay -> mo cong */
+static constexpr float kNgClose     = 120.0f;   /* envelope < nay -> dong */
+static constexpr float kNgFloor     = 0.05f;    /* gain khi dong (~-26 dB) */
 static constexpr float kNgEnvAtk    = 0.05f;    /* envelope bam len */
 static constexpr float kNgEnvRel    = 0.0008f;  /* envelope tut cham */
 static constexpr float kNgGainAtk   = 0.4f;     /* gain mo cong nhanh */
@@ -742,8 +750,20 @@ int SelectableAudioCodec::Read(int16_t* dest, int samples) {
         const float ng_target = ng_open_ ? 1.0f : kNgFloor;
         ng_gain_ += (ng_target - ng_gain_) *
                     (ng_target > ng_gain_ ? kNgGainAtk : kNgGainRel);
-        const int16_t out = static_cast<int16_t>(
-            std::clamp(y * ng_gain_, -32768.0f, 32767.0f));
+        /* Soft limiter thay cho hard clamp: gain 15 dB lam giong noi GAN rat
+         * manh, hard clamp gay meo cung (hai bac) -> ASR kem. Tren nguong
+         * 26000 nen he so 1/4 (toi 32767 khi input ~53000), duoi nguong giu
+         * nguyen nen tieng xa khong bi anh huong. */
+        float v = y * ng_gain_;
+        constexpr float kSoftKnee = 26000.0f;
+        if (v > kSoftKnee) {
+            v = kSoftKnee + (v - kSoftKnee) * 0.25f;
+            if (v > 32767.0f) v = 32767.0f;
+        } else if (v < -kSoftKnee) {
+            v = -kSoftKnee + (v + kSoftKnee) * 0.25f;
+            if (v < -32768.0f) v = -32768.0f;
+        }
+        const int16_t out = static_cast<int16_t>(v);
         /* Dem sample cham rail: gain qua nong hoac tin hieu qua manh ->
          * clip truoc khi toi Opus encoder = meo ngay tu nguon. */
         if (out == 32767 || out == -32768) {

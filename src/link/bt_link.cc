@@ -531,6 +531,14 @@ void BtLinkServerTask(void*) {
         /* UDP peer gio la stale: OPUS_DATA se bay vao IP chet cho toi khi
          * WROOM reconnect (accept() set lai g_udp_peer). Chan som hon. */
         g_udp_ready = false;
+        /* WROOM la A2DP source: TCP rot = khong the con A2DP. Truoc day co
+         * g_a2dp_connected giu true -> /api/state van bao a2dp=true, web hien
+         * nut "Disconnect" cho mot link da chet va bam vao chi nhan 503. */
+        if (g_a2dp_connected) {
+            g_a2dp_connected = false;
+            std::lock_guard<std::mutex> lock(g_a2dp_name_mutex);
+            g_a2dp_name.clear();
+        }
         ESP_LOGW(TAG, "WROOM TCP disconnected (stack HWM=%u byte)",
                  static_cast<unsigned>(uxTaskGetStackHighWaterMark(nullptr)));
     }

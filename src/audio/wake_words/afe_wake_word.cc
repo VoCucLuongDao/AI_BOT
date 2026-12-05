@@ -60,6 +60,7 @@ bool AfeWakeWord::Initialize(AudioCodec* codec, srmodel_list_t* models_list) {
             std::string word;
             while (std::getline(ss, word, ';')) {
                 wake_words_.push_back(word);
+                ESP_LOGI(TAG, "Wake word can noi: '%s'", word.c_str());
             }
         }
     }
@@ -72,6 +73,16 @@ bool AfeWakeWord::Initialize(AudioCodec* codec, srmodel_list_t* models_list) {
         input_format.push_back('R');
     }
     afe_config_t* afe_config = afe_config_init(input_format.c_str(), models_, AFE_TYPE_SR, AFE_MODE_HIGH_PERF);
+    /* Chan doan: in cau hinh AFE thuc te de biet vi sao wake word khong an
+     * (model sai, NS/VAD/AGC tat, hay linear gain qua nho). */
+    ESP_LOGI(TAG,
+             "AFE: input='%s' model='%s' wakenet=%d ns=%d vad=%d agc=%d(mode %d, +%d dB, target -%d dBFS) linear_gain=%.2f",
+             input_format.c_str(),
+             afe_config->wakenet_model_name != nullptr ? afe_config->wakenet_model_name : "(null)",
+             (int)afe_config->wakenet_init, (int)afe_config->ns_init,
+             (int)afe_config->vad_init, (int)afe_config->agc_init,
+             (int)afe_config->agc_mode, afe_config->agc_compression_gain_db,
+             afe_config->agc_target_level_dbfs, (double)afe_config->afe_linear_gain);
     afe_config->aec_init = codec_->input_reference();
     afe_config->aec_mode = AEC_MODE_SR_HIGH_PERF;
     afe_config->afe_perferred_core = 1;

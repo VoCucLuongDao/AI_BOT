@@ -120,7 +120,10 @@ CONFIG_MBEDTLS_DYNAMIC_FREE_CONFIG_DATA=y
 CONFIG_ESP32S3_INSTRUCTION_CACHE_32KB=y
 CONFIG_ESP32S3_DATA_CACHE_LINE_64B=y
 
-CONFIG_SR_WN_WN9_NIHAOXIAOZHI_TTS=y
+# Wake word "Sofia" (model wn9_sophia_tts, label "Sophia").
+# Model duoc chon luc COMPILE: doi dong nay phai xoa
+# sdkconfig.esp32-s3-n16r8-idf va build lai toan bo.
+CONFIG_SR_WN_WN9_SOPHIA_TTS=y
 
 CONFIG_ESP_SYSTEM_EVENT_TASK_STACK_SIZE=4096
 
