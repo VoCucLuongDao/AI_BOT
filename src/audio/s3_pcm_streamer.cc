@@ -39,7 +39,7 @@ constexpr size_t   kOpusFramePcmBytes =
     kOpusFrameSamples * kOutChannels * sizeof(int16_t);   /* 960 B mono */
 constexpr int      kOpusBitrate  = 24000;      /* bps mono: du cho giong noi */
 constexpr size_t   kOpusOutBytes = 512;        /* 1 frame Opus toi da */
-constexpr size_t   kFifoBytes    = 96 * 1024;  /* ~2 s PCM 24k mono (PSRAM) */
+constexpr size_t   kFifoBytes    = 32 * 1024;  /* ~0.7 s PCM 24k mono (PSRAM) — giam lap day internal RAM neu PSRAM bi pha mui */
 /* FIFO rieng cho nguon nhac/radio (PushPcm): chi can hap thu jitter, KHONG
  * can dem 2 s. Task drain dung nhip 20 ms/frame nen moi backlog deu la do
  * tre VINH VIEN (FIFO luon day -> PushPcm block moi lan ghi). 24 KB ~ 0.5 s:
@@ -47,10 +47,13 @@ constexpr size_t   kFifoBytes    = 96 * 1024;  /* ~2 s PCM 24k mono (PSRAM) */
 constexpr size_t   kPcmFifoBytes = 24 * 1024;
 
 /* Stack task phai chua opus_encode (CELT fixed-point, alloca ~20-25 KB
- * o 24 kHz mono). Dat trong PSRAM 64 KB; fallback internal 40/32 KB. */
-constexpr uint32_t kPsramStackBytes    = 64 * 1024;
-constexpr uint32_t kTaskStackBytes     = 40 * 1024;
-constexpr uint32_t kFallbackStackBytes = 32 * 1024;
+ * o 24 kHz mono). Uu tien PSRAM stack de tiet kiem internal RAM:
+ * 32 KB internal chiet het DRAM, khien free SRAM xuong ~419 byte khi test
+ * mic. PSRAM co 8 MB, bo 24 KB stack khong tac dong. Peak do duoc ~22.6 KB
+ * nen 24 KB du margin. Neu PSRAM het block, roi ve internal 24 KB. */
+constexpr uint32_t kPsramStackBytes    = 24 * 1024;  /* PSRAM stack 24 KB */
+constexpr uint32_t kTaskStackBytes     = 24 * 1024;  /* internal fallback 24 KB */
+constexpr uint32_t kFallbackStackBytes = 24 * 1024;  /* xTaskCreate fallback 24 KB */
 /* Nhip 20 ms = 2 tick (CONFIG_FREERTOS_HZ=100) -> vTaskDelayUntil ngu that su. */
 constexpr TickType_t kFrameTicks        = pdMS_TO_TICKS(20);
 constexpr TickType_t kMaxPacingLagTicks = pdMS_TO_TICKS(400);
@@ -103,9 +106,11 @@ struct PcmFifo {
     bool Init(size_t bytes) {
         buf = static_cast<uint8_t*>(heap_caps_malloc(bytes, MALLOC_CAP_SPIRAM));
         if (buf == nullptr) {
-            buf = static_cast<uint8_t*>(heap_caps_malloc(bytes, MALLOC_CAP_8BIT));
-        }
-        if (buf == nullptr) {
+            /* KHONG fallback sang internal RAM: FIFO 32 KB o internal se
+             * chiet het DRAM, khien free SRAM xuong ~331 byte va het he thong.
+             * Neu PSRAM khong du block, bao loi va bo stream. */
+            ESP_LOGE(TAG, "Khong cap phat duoc %u byte PSRAM cho FIFO PCM",
+                     static_cast<unsigned>(bytes));
             return false;
         }
         cap = bytes;
@@ -817,29 +822,21 @@ StackType_t* AllocAlignedStack(uint32_t bytes, uint32_t caps) {
 }
 
 /* Cap (1 lan cho moi slot) vung stack cua task stream.
- * Thu tu: INTERNAL 32 KB truoc (stack traffic = PSRAM traffic nong, nguon
- * corrupt chinh tren PSRAM marginal - IDFGH-17930) -> PSRAM 64 KB ->
- * internal 40 KB -> xTaskCreate fallback. Peak do duoc ~22.6 KB nen 32 KB
- * du margin; neu internal khong du block thi roi ve PSRAM nhu cu. */
+ * Thu tu: PSRAM 24 KB truoc (tiet kiem internal RAM, tranh chiet het DRAM
+ * khi test mic) -> internal 24 KB -> xTaskCreate fallback. PSRAM co 8 MB,
+ * bo 24 KB stack khong tac dong. Peak stack ~22.6 KB nen 24 KB du margin. */
 bool EnsureStreamTaskMemory(int slot) {
     if (s_task_tcb[slot] == nullptr) {
         s_task_tcb[slot] = static_cast<StaticTask_t*>(
             heap_caps_malloc(sizeof(StaticTask_t), MALLOC_CAP_INTERNAL));
     }
     if (s_task_stack[slot] == nullptr) {
-        s_task_stack[slot] = AllocAlignedStack(kFallbackStackBytes,
-                                               MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
-        if (s_task_stack[slot] != nullptr) {
-            s_task_stack_bytes[slot] = kFallbackStackBytes;
-            s_task_stack_where[slot] = "internal 32KB";
-        }
-    }
-    if (s_task_stack[slot] == nullptr) {
+        /* Thu tien PSRAM stack tr bo 32 KB internal RAM. */
         s_task_stack[slot] = AllocAlignedStack(kPsramStackBytes,
                                                MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
         if (s_task_stack[slot] != nullptr) {
             s_task_stack_bytes[slot] = kPsramStackBytes;
-            s_task_stack_where[slot] = "PSRAM";
+            s_task_stack_where[slot] = "PSRAM 24KB";
         }
     }
     if (s_task_stack[slot] == nullptr) {
@@ -847,10 +844,14 @@ bool EnsureStreamTaskMemory(int slot) {
                                                MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
         if (s_task_stack[slot] != nullptr) {
             s_task_stack_bytes[slot] = kTaskStackBytes;
-            s_task_stack_where[slot] = "internal";
-            ESP_LOGW(TAG, "Khong du RAM cho stack; dung internal %u byte",
+            s_task_stack_where[slot] = "internal 24KB";
+            ESP_LOGW(TAG, "Khong du PSRAM cho stack; dung internal %u byte",
                      static_cast<unsigned>(kTaskStackBytes));
         }
+    }
+    if (s_task_stack[slot] == nullptr) {
+        /* Du phong cuoi: xTaskCreate (stack cap tu heap noi bo). */
+        // handled below in LaunchStreamTask via xTaskCreate with kFallbackStackBytes
     }
     return s_task_tcb[slot] != nullptr && s_task_stack[slot] != nullptr;
 }

@@ -424,6 +424,14 @@ bool WifiStation::StartSoftAp(const char* ssid, const char* password,
 }
 
 void WifiStation::SetPowerSaveMode(bool enabled) {
+    /* AP + STA dung chung radio. Modem sleep (WIFI_PS_MIN_MODEM) lam beacon/
+     * ACK cua AP tre -> client (WROOM) phai retry, va tren WROOM WiFi/BT
+     * coexist co the cat ACL A2DP (loa bao "mat ket noi", reason=1 ngay sau
+     * mot su kien WiFi). Board nay cap nguon USB nen khong can tiet kiem:
+     * hien SoftAP thi luon WIFI_PS_NONE. */
+    if (soft_ap_started_) {
+        enabled = false;
+    }
     ESP_ERROR_CHECK(esp_wifi_set_ps(enabled ? WIFI_PS_MIN_MODEM : WIFI_PS_NONE));
 }
 

@@ -89,8 +89,19 @@ status + ô nhập chat).
 - Khối điều khiển WROOM **chỉ bật khi A2DP thật sự kết nối** (`bt.a2dp`) và output đang là
   BLE; nếu chưa có loa, `#wroom-note` hiện "Chua ket noi loa - chon thiet bi trong CAI DAT > BLE."
   và toàn bộ nút/volume bị `disabled`.
-- Nút **Disconnect** trong OUTPUT đi qua `bledisconnect()` (khoá 8 s, chờ `bt.a2dp=false`),
-  không gửi `disconnect` trần để UI không hiện trạng thái "đã ngắt" khi WROOM chưa xác nhận.
+- Nút **Connect** gọi `bleconnect()`: nút của đúng thiết bị đó hiện **"Dang ket noi..."** và
+  bị khoá, các nút Connect khác cũng khoá, cho tới khi `/api/state` báo `bt.a2dp=true`
+  (thành công), WROOM báo `cm02-event:connect-failed` (`ble.pending=false`), hoặc hết
+  `BLE_CONNECT_TIMEOUT_MS` = 40 s. Backend trả `ok` ngay khi đã gửi lệnh sang WROOM nên
+  **không** được reset nút theo phản hồi HTTP (trước đây nút trở lại "Connect" tức thì).
+- Nút **Disconnect** trong OUTPUT đi qua `bledisconnect()`: khoá nút bằng
+  `wroomDisconnectPending` (có **watchdog 12 s**, và `api()` có timeout 15 s nên fetch treo
+  không giữ cờ mãi), chờ `bt.a2dp=false` tối đa 8 s rồi luôn mở khoá.
+  Trước đây `lastBleSig` không chứa cờ này nên khi A2DP đã tắt, chữ ký dữ liệu không đổi →
+  `renderBleSaved()` không chạy lại → nút Connect bị mờ vĩnh viễn cho tới khi tải lại trang.
+- Khi TCP WROOM rớt (loa tắt nguồn/WROOM reboot), `BtLink` đặt lại `g_a2dp_connected=false`
+  và xoá `a2dp_name` → `/api/state` báo `bt.a2dp=false`, danh sách hiện **Connect** thay vì
+  một nút **Disconnect** cho link đã chết (bấm vào chỉ nhận 503).
 - `syncAudio()` chỉ **phản ánh** `audio.output` từ `/api/state`; bấm nút mới POST, nên
   vòng poll/SSE không tạo vòng lặp cấu hình.
 
@@ -98,7 +109,7 @@ status + ô nhập chat).
 
 | Route | Body | Tác dụng |
 |---|---|---|
-| `GET /` | — | Trang UI |
+| `GET /` | — | Trang UI. Trả `ETag` = FNV-1a của `index.html` nhúng + `Cache-Control: no-cache`: trình duyệt luôn revalidate, firmware mới → hash đổi → tải trang mới (trước đây `immutable, max-age=86400` khiến browser giữ UI cũ cả ngày sau khi nạp bản sửa lỗi) |
 | `GET /api/state` | — | Snapshot: `ok`, device_state, `ai_ready`, `uptime` (giây), `heap`/`psram` (KB), `wifi` (`connected`, `ssid`, `ip`, `rssi`, `saved[]`), ap, `mdns` (`hostname`), audio path, mic (`enabled`, `active`, `test`, `type`), bt (`a2dp`, `a2dp_name`), ble (`saved[]`), pcm_stream, chat (120 dòng cuối) |
 | `GET /api/events` | — | **SSE stream** (text/event-stream): `event: state` = full state JSON khi state đổi hoặc mỗi 5s; `event: line` = từng dòng chat mới `{r,t,ts}`; comment `:ka` heartbeat 10s. Chạy trong task riêng (`web_sse`) qua `httpd_req_async_handler_begin/complete` vì httpd single-threaded — handler trả về ngay, không block API khác. |
 | `POST /api/chat` | `{text}` | Gui text turn khi WiFi/AI san sang; mic co the bat, audio TTS van theo output da chon |
@@ -113,7 +124,7 @@ status + ô nhập chat).
 | `POST /api/wifi/clear` | `{}` | Xóa WiFi đã lưu + reboot |
 | `POST /api/ble/connect` | `{name,arg?}` | Gửi `connect <arg\|name>` sang WROOM; không cần mật khẩu. Khi WROOM báo `A2DP_CONNECTED` (kèm ` | peer=<tên>`), S3 lưu tên thiết bị vừa kết nối vào BLE list (NVS `ble`) — ưu tiên tên trong `pending`, nếu không có thì dùng tên WROOM báo (auto-reconnect / kết nối từ phía điện thoại) |
 | `POST /api/ble/scan` | `{}` | Gửi `scan` sang WROOM (~13 s); kết quả WROOM in ra được UI bắt từ dòng chat `r:"wroom"` (`  N) [audio] <tên> <MAC> rssi <dBm>`). WROOM in `cm02-event:devices-ready` (hoặc `devices-empty`) khi quét xong → UI kết thúc trạng thái "Dang quet..." ngay; fallback timeout 55 s |
-| `POST /api/ble/disconnect` | `{}` | Gửi `disconnect` sang WROOM (ngắt A2DP). UI khoá nút (`wroomDisconnectPending`) tới khi `/api/state` báo `bt.a2dp=false`, tối đa 8 s |
+| `POST /api/ble/disconnect` | `{}` | Gửi `disconnect` sang WROOM (ngắt A2DP). UI khoá nút (`wroomDisconnectPending`) tới khi `/api/state` báo `bt.a2dp=false`, tối đa 8 s; watchdog 12 s + `api()` timeout 15 s đảm bảo nút luôn mở lại được |
 | `POST /api/ble/remove` | `{name}` | Xóa khỏi BLE list |
 | `POST /api/ble/clear` | `{}` | Xóa toàn bộ BLE list |
 | `POST /api/audio` | `{input?,output?}` | `uart|mic|es8311` / `uart|wroom|spk|es8311`. UI chỉ gửi `output` (`ble`→`wroom`) khi bấm nút OUTPUT; giá trị trả về (`input`,`output`) được `syncAudio()` phản ánh lại UI, không POST vòng lặp |
@@ -159,9 +170,19 @@ Danh sách chia làm 2 chỗ đúng theo bố cục UI:
   `cm02-event:devices-ready` / `cm02-event:devices-empty` → `finishBleScan()`
   bật lại nút và in "Quet xong: N thiet bi". Timeout 55 s chỉ là lưới an toàn
   khi TCP WROOM rớt giữa lúc quét (trước đây UI phải chờ đủ 13 s rồi tự đoán).
+- **Connect** (`bleconnect()`): đặt `bleConnectPendingName`, vẽ lại danh sách để đúng dòng
+  đó hiện "Dang ket noi..." (disabled) và mọi nút Connect khác bị khoá; sau đó poll
+  `/api/state` mỗi 700 ms tới khi `bt.a2dp=true` (thành công), `ble.pending=false`
+  (WROOM báo `cm02-event:connect-failed`) hoặc hết 40 s. Khi đang kết nối ở view
+  **CAI DAT > BLE** thì ở lại view đó (thiết bị mới chưa có trong `ble.saved`), chỉ
+  chuyển sang danh sách đã lưu khi kết nối xong.
 - **Disconnect** (`bledisconnect()`) khoá nút bằng `wroomDisconnectPending` và
   poll `/api/state` mỗi 700 ms tới khi `bt.a2dp=false` (tối đa 8 s) — nhờ vậy
   danh sách BLE không nhảy về "Connect" trước khi WROOM thật sự ngắt.
+  Cờ này **luôn** được mở lại: có watchdog 12 s (WROOM im lặng/loa đã tắt) và
+  `api()` có timeout 15 s (fetch không treo vô hạn). `lastBleSig` có chứa
+  `wroomDisconnectPending` — thiếu nó thì khi `a2dp` đã false, chữ ký không đổi,
+  danh sách không được vẽ lại và nút Connect bị mờ vĩnh viễn.
 - `parseBleFromWroom()` lấy tên thiết bị đang kết nối từ `| peer=<tên>` trong
   dòng `a2dp: da ket noi`, và `/api/state` trả `bt.a2dp_name` để tô đậm đúng
   dòng trong danh sách.

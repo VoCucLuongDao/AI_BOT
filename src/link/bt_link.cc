@@ -531,6 +531,14 @@ void BtLinkServerTask(void*) {
         /* UDP peer gio la stale: OPUS_DATA se bay vao IP chet cho toi khi
          * WROOM reconnect (accept() set lai g_udp_peer). Chan som hon. */
         g_udp_ready = false;
+        /* WROOM la A2DP source: TCP rot = khong the con A2DP. Truoc day co
+         * g_a2dp_connected giu true -> /api/state van bao a2dp=true, web hien
+         * nut "Disconnect" cho mot link da chet va bam vao chi nhan 503. */
+        if (g_a2dp_connected) {
+            g_a2dp_connected = false;
+            std::lock_guard<std::mutex> lock(g_a2dp_name_mutex);
+            g_a2dp_name.clear();
+        }
         ESP_LOGW(TAG, "WROOM TCP disconnected (stack HWM=%u byte)",
                  static_cast<unsigned>(uxTaskGetStackHighWaterMark(nullptr)));
     }
@@ -662,9 +670,12 @@ bool BtLink::SendPcmPacket(uint8_t type, const void* data, size_t length) {
         if (uret == total) {
             return true;
         }
-        if (uret < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+        if (uret < 0 && (errno == EAGAIN || errno == EWOULDBLOCK ||
+                         errno == ENOMEM)) {
+            /* ENOMEM (12) = lwIP het pbuf, khong the cap datagram ngay lap tuc:
+             * bo frame, stream tiep tuc (mat 1 frame 20ms tot hon stall/nhieng). */
             if (++s_udp_drops % 100 == 1) {
-                ESP_LOGW(TAG, "OPUS_DATA UDP drop: tx queue day (%d)",
+                ESP_LOGW(TAG, "OPUS_DATA UDP drop: tx queue day/bo nho (%d)",
                          s_udp_drops);
             }
             return true;    /* bo frame, stream tiep tuc */

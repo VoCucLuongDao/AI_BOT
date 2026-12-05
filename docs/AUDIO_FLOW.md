@@ -43,6 +43,7 @@ flowchart LR
 | playback queue | tối đa 2 task PCM | `MAX_PLAYBACK_TASKS_IN_QUEUE` |
 | AEC | **tắt** (`aec_mode_ = kAecOff`) | `sdkconfig.defaults` |
 | Wake word | AFE wakenet, gửi kèm dữ liệu lên server | `CONFIG_USE_AFE_WAKE_WORD`, `CONFIG_SEND_WAKE_WORD_DATA` |
+| Từ đánh thức đang dùng | **"Sofia"** — model `wn9_sophia_tts` (`CONFIG_SR_WN_WN9_SOPHIA_TTS`) | `sdkconfig.defaults` (chọn lúc **compile**) |
 
 ---
 
@@ -56,6 +57,42 @@ Thiết bị ở `kDeviceStateIdle`, `EnableWakeWordDetection(true)` +
   `AfeWakeWord::AudioDetectionTask()` → callback `on_wake_word_detected` →
   `xEventGroupSetBits(MAIN_EVENT_WAKE_WORD_DETECTED)`.
 - `main_event_loop` gọi `Application::OnWakeWordDetected()`.
+
+Từ đánh thức là **"Sofia"** (`CONFIG_SR_WN_WN9_SOPHIA_TTS=y`, model
+`wn9_sophia_tts`, metadata ghi `Sophia`). Model được chọn **lúc compile**:
+đổi `sdkconfig.defaults` thì phải xoá `sdkconfig.esp32-s3-n16r8-idf` và build
+lại toàn bộ. Sau khi boot, log `AfeWakeWord` in ra đúng câu cần nói:
+
+```
+Wake word can noi: 'Sophia'
+AFE: input='M' model='wn9_sophia_tts' wakenet=1 ns=0 vad=1 agc=0(...)
+Wakenet threshold -> 0.550 (rc=1, 1=OK/-1=unsupported)
+Audio detection task started, feed size: 512 fetch size: 512
+```
+
+### Chẩn đoán wake word (khi nói "Sofia" mà không thức)
+
+`afe_wake_word.cc` có 3 log chẩn đoán, bật/tắt bằng macro
+`WAKE_WORD_DIAG_INTERVAL_US` (mặc định 5 s, đặt 0 để tắt):
+
+| Log | Ý nghĩa / cách đọc |
+| --- | --- |
+| `AFE in: N frames/5s size=512 rms=.. peak=..` | Mức mic **trước** AFE. `rms` < 10 = mic/I2S không có tín hiệu; nói bình thường phải ~200–3000. `N` phải ~**155** (31,25 frame × 5 s); ~84 ⇒ đang mất ~46 % mẫu (xem mục 5.1) |
+| `AFE feed size mismatch: got X, expect 512` | Resampler 24 k → 16 k trả sai số sample → AFE lệch khung, **không bao giờ** detect |
+| `AFE fetch: .. volume=-.. dB vad=.. wake=0 ..` | `volume` = mức trên cửa sổ receptive field của wakenet (~1.5 s, **trước AGC**). Nói "Sofia" mà < -50 dB thì wakenet mù |
+| `AFE wake state=-1/1 ..` | `-1` = channel verified (suýt trúng), `1` = DETECTED |
+
+Nếu `rms`/`volume` bình thường mà `wake=0` mãi: hạ ngưỡng
+`WAKE_WORD_DETECT_THRESHOLD` (đầu `afe_wake_word.cc`, mặc định **0.55**;
+model tự khai 0.647/0.649 trong `_MODEL_INFO_`, đặt `0` = giữ nguyên).
+
+Lưu ý: đường mic có band-pass **200 Hz – 4 kHz** (4 bậc) + noise gate
+(`kNgOpen`/`kNgFloor`) trong `selectable_audio_codec.cc`. Âm /s/ của "Sofia"
+nằm ở 4–8 kHz nên bị cắt ~20 dB — nếu nghi ngờ, tạm nâng `mic_lp_`/`mic_lp2_`
+lên 6 kHz để thử.
+
+Wake word chỉ chạy khi **mic bật** (`Bat mic`) và state là `idle` (hoặc
+`speaking` với AFE). Dừng "Test mic" **không** tắt mic nữa.
 
 Hai đường vào khác:
 - **Nhấn nút BOOT** → `ToggleChatState()` → `StartListening()`.
@@ -103,6 +140,14 @@ AudioInputTask()
 ```
 
 - `GetFeedSize()` của AFE quyết định mỗi lần đọc bao nhiêu mẫu (theo model).
+- **Số byte đọc I2S phải đúng của lần gọi hiện tại** (`need`), không dùng
+  dung lượng scratch (`rx_scratch_size_`). Scratch chỉ **tăng** (mic test cần
+  1440 mẫu @24 kHz = 11520 B, wake word/ASR chỉ cần 768 mẫu = 6144 B); nếu
+  `i2s_channel_read()` đọc theo dung lượng thì sau khi chạy "Test mic" mọi
+  lần đọc sau đều block 60 ms, lấy 1440 frame rồi **vứt 672 frame** → mic chỉ
+  còn ~54 % mẫu, audio bị khoét lỗ 28 ms mỗi 60 ms. Triệu chứng: log chẩn
+  đoán `AFE in: ~84 frames/5s` (đúng phải ~155) và wake word gần như không
+  bao giờ khớp. Xem mục 3 — chẩn đoán wake word.
 - Tiết kiệm điện: timer `audio_power_timer` 1 s kiểm tra, nếu **quá 15 s**
   (`AUDIO_POWER_TIMEOUT_MS`) không có dữ liệu vào/ra thì gọi
   `codec_->EnableInput(false)` / `EnableOutput(false)` và dừng timer.
@@ -302,6 +347,8 @@ sequenceDiagram
 | Tiếng bị ngắt quãng | send/decode queue đầy, mạng chậm | các `MAX_*_IN_QUEUE` |
 | Loa rè khi vừa nói vừa nghe | AEC đang tắt → dùng `kListeningModeAutoStop` thay vì `realtime` | `SetListeningMode` |
 | Wake word không ăn khi đang nói | chỉ AFE wake word được bật trong `Speaking` | `SetDeviceState` |
+| Nói "Sofia" không thức | xem log `AFE in`/`AFE fetch` (mục 3): mức mic, size khung, ngưỡng | `afe_wake_word.cc` |
+| Wake word chỉ thức **1 lần** rồi thôi | mic mất mẫu do `i2s_channel_read` đọc theo dung lượng scratch (mục 5.1) → `AFE in` chỉ ~84 frames/5s thay vì ~155 | `selectable_audio_codec.cc` `Read()` |
 | Mic "câm" sau khi đổi trạng thái | `EnableVoiceProcessing`/`EnableWakeWordDetection` sai cặp | `audio_service.cc:520-560` |
 | Trễ ~2 s | send queue đã đầy 40 packet (mất/buffer) | `MAX_SEND_PACKETS_IN_QUEUE` |
 
@@ -315,6 +362,9 @@ sequenceDiagram
 | Bật AEC trên thiết bị | `CONFIG_USE_DEVICE_AEC=y` + codec phải có kênh reference (board này **không có**) |
 | Bật VAD phía server | `CONFIG_USE_SERVER_AEC=y`, timestamp sẽ được đính vào packet v2 |
 | Nghe/xuống 16 kHz | đổi `AUDIO_INPUT/OUTPUT_SAMPLE_RATE` = 16000 (bớt resample) |
+| Tăng khả năng bắt âm xa (mic INMP441) | `input_gain_` trong `SelectableAudioCodec` (dB, mặc định **15**) và ngưỡng noise gate `kNgOpen`/`kNgClose`/`kNgFloor` cùng file; có soft limiter chống méo khi gần mic |
+| Loa Bluetooth (WROOM) to hơn | `A2DP_OUTPUT_BOOST_PCT` trong `bt_a2dp.c` (mặc định **200** = +6 dB, kèm peak limiter) và `VOLUME_DEFAULT_PCT` = **100** |
+| Loa I2S nội bộ (MAX98357) to hơn | `output_volume_` (0-100) hoặc MCP `self.audio_speaker.set_volume` |
 | Tăng buffer chống mạng chậm | `MAX_SEND_PACKETS_IN_QUEUE`, `MAX_DECODE_PACKETS_IN_QUEUE` |
 | Đổi độ nhạy VAD | `AfeAudioProcessor::Initialize()`: `vad_mode`, `vad_min_noise_ms` |
 | Tắt NS cho nhẹ CPU | `afe_config->ns_init = false` |

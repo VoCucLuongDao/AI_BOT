@@ -17,6 +17,12 @@
 #include <algorithm>
 #include <cmath>
 
+/* Cau hinh rieng cho AAC: VOV phat AAC+ (HE-AAC, icy-br 40-48 kbps,
+ * SBR 48 kHz). Mac dinh esp_aac_dec chay aac_plus_enable = false -> SBR bi bo
+ * qua, giai ma ra nua toc do / nghe nhu tua cham. Bat AAC+ cho moi luong AAC
+ * la vo hai voi AAC-LC (decoder chi dung SBR khi bitstream co extension). */
+#include "decoder/impl/esp_aac_dec.h"
+
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
 
@@ -960,9 +966,15 @@ bool AudioStreamPlayer::InitDecoder(AudioDecoderType type)
     esp_audio_simple_dec_register_default();
 
     esp_audio_simple_dec_cfg_t cfg = {};
+    esp_aac_dec_cfg_t aac_cfg = ESP_AAC_DEC_CONFIG_DEFAULT();
     switch (type) {
         case AudioDecoderType::AAC:
             cfg.dec_type = ESP_AUDIO_SIMPLE_DEC_TYPE_AAC;
+            /* VOV (va phan lon radio VN) la AAC+/HE-AAC. Khong bat SBR thi
+             * giai ma sai toc do. ADTS van do decoder tu doc header. */
+            aac_cfg.aac_plus_enable = true;
+            cfg.dec_cfg  = &aac_cfg;
+            cfg.cfg_size = sizeof(aac_cfg);
             break;
         case AudioDecoderType::FLAC:
             cfg.dec_type = ESP_AUDIO_SIMPLE_DEC_TYPE_FLAC;
@@ -972,8 +984,10 @@ bool AudioStreamPlayer::InitDecoder(AudioDecoderType type)
             cfg.dec_type = ESP_AUDIO_SIMPLE_DEC_TYPE_MP3;
             break;
     }
-    cfg.dec_cfg  = nullptr;
-    cfg.cfg_size = 0;
+    if (type != AudioDecoderType::AAC) {
+        cfg.dec_cfg  = nullptr;
+        cfg.cfg_size = 0;
+    }
 
     esp_audio_err_t ret = esp_audio_simple_dec_open(&cfg, &decoder_);
     if (ret != ESP_AUDIO_ERR_OK || !decoder_) {

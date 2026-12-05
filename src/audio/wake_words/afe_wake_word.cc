@@ -2,11 +2,26 @@
 #include "audio_service.h"
 
 #include <esp_log.h>
+#include <esp_timer.h>
+#include <cmath>
 #include <sstream>
 
 #define DETECTION_RUNNING_EVENT 1
 
 #define TAG "AfeWakeWord"
+
+/* Nguong detect cua wakenet (0.4 .. 0.9999). Model wn9_sophia_tts tu khai
+ * bao 0.647 (90%) / 0.649 (95%) trong _MODEL_INFO_. Ha xuong 0.55 de tang
+ * recall khi noi khong that giong TTS; dat 0 = giu nguong goc cua model.
+ * AFE chi ho tro override cho wakenet index 1..2 (chi dung 1 model o day). */
+#ifndef WAKE_WORD_DETECT_THRESHOLD
+#define WAKE_WORD_DETECT_THRESHOLD 0.55f
+#endif
+
+/* Chu ky log chan doan mic -> AFE (us). 0 = tat. Bat lai de debug wake word. */
+#ifndef WAKE_WORD_DIAG_INTERVAL_US
+#define WAKE_WORD_DIAG_INTERVAL_US (5LL * 1000 * 1000)
+#endif
 
 AfeWakeWord::AfeWakeWord()
     : afe_data_(nullptr),
@@ -60,6 +75,7 @@ bool AfeWakeWord::Initialize(AudioCodec* codec, srmodel_list_t* models_list) {
             std::string word;
             while (std::getline(ss, word, ';')) {
                 wake_words_.push_back(word);
+                ESP_LOGI(TAG, "Wake word can noi: '%s'", word.c_str());
             }
         }
     }
@@ -72,6 +88,16 @@ bool AfeWakeWord::Initialize(AudioCodec* codec, srmodel_list_t* models_list) {
         input_format.push_back('R');
     }
     afe_config_t* afe_config = afe_config_init(input_format.c_str(), models_, AFE_TYPE_SR, AFE_MODE_HIGH_PERF);
+    /* Chan doan: in cau hinh AFE thuc te de biet vi sao wake word khong an
+     * (model sai, NS/VAD/AGC tat, hay linear gain qua nho). */
+    ESP_LOGI(TAG,
+             "AFE: input='%s' model='%s' wakenet=%d ns=%d vad=%d agc=%d(mode %d, +%d dB, target -%d dBFS) linear_gain=%.2f",
+             input_format.c_str(),
+             afe_config->wakenet_model_name != nullptr ? afe_config->wakenet_model_name : "(null)",
+             (int)afe_config->wakenet_init, (int)afe_config->ns_init,
+             (int)afe_config->vad_init, (int)afe_config->agc_init,
+             (int)afe_config->agc_mode, afe_config->agc_compression_gain_db,
+             afe_config->agc_target_level_dbfs, (double)afe_config->afe_linear_gain);
     afe_config->aec_init = codec_->input_reference();
     afe_config->aec_mode = AEC_MODE_SR_HIGH_PERF;
     afe_config->afe_perferred_core = 1;
@@ -80,6 +106,16 @@ bool AfeWakeWord::Initialize(AudioCodec* codec, srmodel_list_t* models_list) {
     
     afe_iface_ = esp_afe_handle_from_config(afe_config);
     afe_data_ = afe_iface_->create_from_config(afe_config);
+
+    /* Ghi de nguong detect de biet wakenet co bao gio DETECTED khong.
+     * set_wakenet_threshold tra 1 = OK, -1 = model khong ho tro. */
+    if (WAKE_WORD_DETECT_THRESHOLD > 0.0f && afe_iface_->set_wakenet_threshold != nullptr) {
+        int rc = afe_iface_->set_wakenet_threshold(afe_data_, 1, WAKE_WORD_DETECT_THRESHOLD);
+        ESP_LOGI(TAG, "Wakenet threshold -> %.3f (rc=%d, 1=OK/-1=unsupported)",
+                 (double)WAKE_WORD_DETECT_THRESHOLD, rc);
+    } else {
+        ESP_LOGI(TAG, "Wakenet threshold: giu mac dinh cua model");
+    }
 
     xTaskCreate([](void* arg) {
         auto this_ = (AfeWakeWord*)arg;
@@ -99,8 +135,12 @@ void AfeWakeWord::Start() {
 }
 
 void AfeWakeWord::Stop() {
-    xEventGroupClearBits(event_group_, DETECTION_RUNNING_EVENT);
-    if (afe_data_ != nullptr) {
+    /* Chi reset buffer khi THUC SU dang chay: sau moi lan detect, Stop() duoc
+     * goi 2 lan (1 trong AudioDetectionTask, 1 tu EnableWakeWordDetection)
+     * -> reset_buffer lan 2 chay chen vao luc task detect dang block trong
+     * fetch_with_delay. Giu 1 lan reset cho an toan. */
+    EventBits_t was = xEventGroupClearBits(event_group_, DETECTION_RUNNING_EVENT);
+    if ((was & DETECTION_RUNNING_EVENT) && afe_data_ != nullptr) {
         afe_iface_->reset_buffer(afe_data_);
     }
 }
@@ -109,6 +149,59 @@ void AfeWakeWord::Feed(const std::vector<int16_t>& data) {
     if (afe_data_ == nullptr) {
         return;
     }
+
+    /* Chan doan 1: so sample moi lan feed PHAI bang get_feed_chunksize().
+     * ReadAudioData() resample 24 kHz -> 16 kHz nen neu resampler tra ve
+     * 511/513 thay vi 512 thi AFE doc le khung -> khong bao gio detect.
+     * Chi log khi sai (rate-limit 5 s) de khong spam. */
+    if (WAKE_WORD_DIAG_INTERVAL_US > 0) {
+        static int64_t s_size_log_us = 0;
+        const int expect = afe_iface_->get_feed_chunksize(afe_data_);
+        if (expect > 0 && (int)data.size() != expect) {
+            const int64_t now = esp_timer_get_time();
+            if (now - s_size_log_us >= WAKE_WORD_DIAG_INTERVAL_US) {
+                s_size_log_us = now;
+                ESP_LOGW(TAG, "AFE feed size mismatch: got %u, expect %d",
+                         (unsigned)data.size(), expect);
+            }
+        }
+
+        /* Chan doan 2: muc am luong mic thuc te di vao AFE.
+         * rms ~ 0  -> khong co tin hieu (I2S/mic/kenh sai).
+         * rms > 300 -> co tieng noi; neu van khong detect thi loi o
+         * model/nguong chu khong phai gain. */
+        static int64_t s_log_us = 0;
+        static uint32_t s_calls = 0;
+        static uint64_t s_samples = 0;
+        static double s_sum_sq = 0.0;
+        static int32_t s_peak = 0;
+        int32_t peak = 0;
+        double sum_sq = 0.0;
+        for (int16_t v : data) {
+            const int32_t a = (v < 0) ? -(int32_t)v : (int32_t)v;
+            if (a > peak) peak = a;
+            sum_sq += (double)v * (double)v;
+        }
+        if (peak > s_peak) s_peak = peak;
+        s_sum_sq += sum_sq;
+        s_samples += data.size();
+        s_calls++;
+        const int64_t now = esp_timer_get_time();
+        if (s_log_us == 0) s_log_us = now;
+        if (now - s_log_us >= WAKE_WORD_DIAG_INTERVAL_US) {
+            const double rms = s_samples ? std::sqrt(s_sum_sq / (double)s_samples) : 0.0;
+            ESP_LOGI(TAG, "AFE in: %lu frames/%llus size=%u rms=%.0f peak=%ld",
+                     (unsigned long)s_calls,
+                     (unsigned long long)((now - s_log_us) / 1000),
+                     (unsigned)data.size(), rms, (long)s_peak);
+            s_log_us = now;
+            s_calls = 0;
+            s_samples = 0;
+            s_sum_sq = 0.0;
+            s_peak = 0;
+        }
+    }
+
     afe_iface_->feed(afe_data_, data.data());
 }
 
@@ -125,12 +218,46 @@ void AfeWakeWord::AudioDetectionTask() {
     ESP_LOGI(TAG, "Audio detection task started, feed size: %d fetch size: %d",
         feed_size, fetch_size);
 
+    int64_t diag_log_us = 0;
+    int diag_fetches = 0;
+    float diag_volume = -120.0f;
+    int diag_vad = 0;
+
     while (true) {
         xEventGroupWaitBits(event_group_, DETECTION_RUNNING_EVENT, pdFALSE, pdTRUE, portMAX_DELAY);
 
         auto res = afe_iface_->fetch_with_delay(afe_data_, portMAX_DELAY);
         if (res == nullptr || res->ret_value == ESP_FAIL) {
-            continue;;
+            continue;
+        }
+
+        /* Chan doan 3: data_volume = muc am luong (dB) TRUOC AGC tren cua so
+         * receptive field cua wakenet (~1.5 s). Day la tin hieu quyet dinh:
+         * noi "Sophia" ma volume chi -60 dB thi wakenet khong the detect. */
+        if (WAKE_WORD_DIAG_INTERVAL_US > 0) {
+            diag_fetches++;
+            diag_volume = res->data_volume;
+            diag_vad = (int)res->vad_state;
+            const int64_t now = esp_timer_get_time();
+            if (diag_log_us == 0) diag_log_us = now;
+            if (now - diag_log_us >= WAKE_WORD_DIAG_INTERVAL_US) {
+                ESP_LOGI(TAG,
+                         "AFE fetch: %d frames/%llus volume=%.1f dB vad=%d wake=%d ringfree=%.2f",
+                         diag_fetches, (unsigned long long)((now - diag_log_us) / 1000),
+                         (double)diag_volume, diag_vad, (int)res->wakeup_state,
+                         (double)res->ringbuff_free_pct);
+                diag_log_us = now;
+                diag_fetches = 0;
+            }
+        }
+
+        /* Log moi trang thai khac NO_DETECT (ke ca CHANNEL_VERIFIED = -1):
+         * wakenet "suyt trung" cung la thong tin quy de biet model co nghe
+         * thay tu khoa hay khong. */
+        if (res->wakeup_state != WAKENET_NO_DETECT) {
+            ESP_LOGI(TAG, "AFE wake state=%d model_index=%d volume=%.1f dB vad=%d",
+                     (int)res->wakeup_state, res->wakenet_model_index,
+                     (double)res->data_volume, (int)res->vad_state);
         }
 
         // Store the wake word data for voice recognition, like who is speaking

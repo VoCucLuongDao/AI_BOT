@@ -21,6 +21,10 @@ This project has been converted from ESP-IDF framework to PlatformIO ESP32-IDF f
   sample rates, Opus framing, state gates and known failure modes. (Vietnamese)
 - `docs/WIFI_TCP_MUSIC_CONTROL.md` — UART commands forwarded over the S3
   SoftAP/TCP link to the ESP32-WROOM Bluetooth speaker. (Vietnamese)
+- `docs/RADIO.md` — VOV internet radio: which endpoints still work (SHOUTcast
+  ports 8001/8003/8059), why `https://stream.vovmedia.vn/...` is dead (TLS 526),
+  the HE-AAC / `aac_plus_enable` requirement, and the HLS-only channels.
+  (Vietnamese)
 
 ## Build Commands
 
@@ -132,6 +136,13 @@ Key dependencies include:
 - Assets are embedded during build process
 - PSRAM is required for proper operation
 - AFE wake word is used by default for ESP32-S3
+- **`SelectableAudioCodec::Read()` must read exactly `need` bytes from I2S**,
+  never `rx_scratch_size_` (that is only the capacity, and it grows to the mic
+  test size 1440 samples @24 kHz). Reading the capacity made every following
+  32 ms request block for 60 ms and discard 672 frames → the mic stream lost
+  ~46 % of samples (chopped, 28 ms holes every 60 ms). Symptom: wake word
+  detects once every blue moon, `AFeWakeWord` log
+  `AFE in: ~84 frames/5s` instead of ~155. See `docs/AUDIO_FLOW.md` §3/§5.1.
 - **One Opus path to WROOM**: voice AI packets are forwarded without
   re-encoding (`ForwardCompressedPacket`), while mic test and music/radio/local
   PCM are encoded to 24 kHz mono Opus by `S3PcmStreamer`
@@ -140,8 +151,12 @@ Key dependencies include:
   `[seq u16 LE][Opus frame]` with a framed-TCP fallback.
   `EndCompressedStream()` is called from `AudioService::ResetDecoder()` and
   when the selected output/test stream is stopped; disabling mic input does not
-  interrupt TTS output. The WROOM keeps A2DP in STREAMING for 10 s (music can resume instantly)
-  and then suspends it on its own.
+  interrupt TTS output. The WROOM starts the A2DP stream right after `CONNECTED`
+  and keeps it in STREAMING forever (the data callback feeds zeros when there is
+  no PCM) — no automatic idle suspend: EW90 drops an idle A2DP link after a few
+  seconds (`reason=1` + page timeout `0x104`), and keeping the stream also keeps
+  `ESP_COEX_BT_ST_A2DP_STREAMING` set so Wi-Fi bursts cannot starve the ACL.
+  `Pause`/`Stop`/heap guard still suspend explicitly.
 - **Shared wire protocol, generated copies**: `shared/bt_link_protocol.h` is the
   single source of truth (magic `0xB7`, `BT_LINK_PROTOCOL_VERSION = 3`, sizes,
   ports, AP credentials, message types, `bt_link_status_code_t`,
@@ -255,6 +270,15 @@ normal `pio run`.
   `pio run 2>&1 | Out-File` output may hide or mangle them; capture with
   `cmd /c "pio run > log.txt 2>&1"` when debugging Kconfig.
 - Firmware flash usage is ~69 % of the 4 MB app partition after the LCD/LVGL removal.
+- **VOV radio: never use `https://stream.vovmedia.vn/...`** — port 443 fails the
+  TLS handshake for every client (`TLSV1_ALERT_INTERNAL_ERROR` / mbedtls
+  `-0x7780`, Cloudflare 526 on the origin cert), so `AudioStreamPlayer` just logs
+  `Failed to connect`. The real SHOUTcast origin is still up on plain HTTP:
+  `:8001` VOV1, `:8003` VOV2, `:8059` VOV Mekong (AAC+ / HE-AAC 48 kHz, path is
+  ignored). Everything else (VOV3/VOV5/VOV GT/VOV4) is HLS-only and unsupported
+  by the current single-body HTTP reader. HE-AAC also needs
+  `aac_plus_enable = true` in `AudioStreamPlayer::InitDecoder()`, otherwise audio
+  decodes at half speed. Full detail: `docs/RADIO.md`.
 - **WROOM A2DP dies with `no buffer TxCnt 0` when its internal heap cannot give a
   4112 B contiguous block** (`BTC_MEDIA_AA_BUF_SIZE` = 4096+16, one per SBC
   packet, up to 27 queued ≈ 108 KB). Signature on the S3 UART/web log:

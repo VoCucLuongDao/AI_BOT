@@ -918,55 +918,49 @@ bool Application::SetMicTestEnabled(bool enable) {
         return false;
     }
     if (!enable) {
-        mic_enabled_ = false;
-        {
-            Settings mic_settings("mic", true);
-            mic_settings.SetBool("enabled", false);
+        if (!mic_test_enabled_) {
+            return true;
         }
+        mic_test_enabled_ = false;
         Schedule([this]() {
             StopMicTest();
-            mic_test_enabled_ = false;
-            audio_service_.SetMicEnabled(false);
-            audio_service_.EnableWakeWordDetection(false);
+            /* Giu mic bat sau khi test: truoc day tat mic -> nguoi dung
+             * khong con danh thuc duoc AI bang giong noi cho toi khi bam
+             * "Bat mic" lai. Bat lai wake word neu dang idle. */
+            audio_service_.SetMicEnabled(mic_enabled_);
+            if (mic_enabled_ && device_state_ == kDeviceStateIdle) {
+                audio_service_.EnableWakeWordDetection(true);
+            }
         });
-    }
-    if (mic_test_enabled_ == enable) {
         return true;
     }
-    if (enable && !mic_enabled_) {
+
+    if (mic_test_enabled_) {
+        return true;
+    }
+    if (!mic_enabled_) {
         mic_enabled_ = true;
         Settings mic_settings("mic", true);
         mic_settings.SetBool("enabled", true);
         Schedule([this]() { audio_service_.SetMicEnabled(true); });
     }
-    mic_test_enabled_ = enable;
-    Schedule([this, enable]() {
-        if (enable) {
-            if (device_state_ != kDeviceStateIdle) {
-                mic_test_enabled_ = false;
-                web_console::Notify("Mic test not started: AI conversation is active.");
-                return;
-            }
-            PauseMusicForVoice();
-            StopOtherMedia(MediaComponent::kMusic);
-            AudioCodec* codec = Board::GetInstance().GetAudioCodec();
-            if (codec != nullptr &&
-                codec->GetAudioOutputType() == AudioOutputType::kWroom) {
-                S3PcmStreamer::FlushPcm();
-            }
-            audio_service_.EnableWakeWordDetection(false);
-            audio_service_.EnableVoiceProcessing(false);
-            audio_service_.EnableMicTest(true);
-        } else {
-            mic_enabled_ = false;
-            {
-                Settings mic_settings("mic", true);
-                mic_settings.SetBool("enabled", false);
-            }
-            StopMicTest();
-            audio_service_.SetMicEnabled(false);
-            audio_service_.EnableWakeWordDetection(false);
+    mic_test_enabled_ = true;
+    Schedule([this]() {
+        if (device_state_ != kDeviceStateIdle) {
+            mic_test_enabled_ = false;
+            web_console::Notify("Mic test not started: AI conversation is active.");
+            return;
         }
+        PauseMusicForVoice();
+        StopOtherMedia(MediaComponent::kMusic);
+        AudioCodec* codec = Board::GetInstance().GetAudioCodec();
+        if (codec != nullptr &&
+            codec->GetAudioOutputType() == AudioOutputType::kWroom) {
+            S3PcmStreamer::FlushPcm();
+        }
+        audio_service_.EnableWakeWordDetection(false);
+        audio_service_.EnableVoiceProcessing(false);
+        audio_service_.EnableMicTest(true);
     });
     return true;
 }
