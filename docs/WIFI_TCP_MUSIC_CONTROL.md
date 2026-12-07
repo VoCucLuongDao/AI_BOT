@@ -94,8 +94,10 @@ WROOM console <- TCP status <- WROOM (hien tren web, role "wroom")
   luồng AI.
 - WROOM ở chế độ production (`DEBUG_MODE=0`) phát Opus stream từ S3 như
   thường. Nút **Test device** trên web phát file `data/sample.mp3` từ SPIFFS
-  của WROOM một lần qua loa A2DP đã kết nối; trong lúc test, firmware tạm
-  dừng Opus và khôi phục bộ đệm sau khi phát xong. Nạp file bằng
+  của WROOM một lần qua loa A2DP đã kết nối; trong lúc test, firmware đóng
+  *cổng đọc nguồn* của A2DP data callback (`bt_a2dp_set_source_gate(false)`)
+  để thay nguồn mà **không** suspend AVDTP (EW90 ngắt kết nối khi nhận SUSPEND),
+  rồi khôi phục bộ đệm sau khi phát xong. Nạp file bằng
   `tools\upload_fs.ps1` trong project WROOM trước lần test đầu tiên.
   Volume là software gain trong `a2d_data_cb` (loa này bỏ qua mọi cơ chế AVRCP
   volume).

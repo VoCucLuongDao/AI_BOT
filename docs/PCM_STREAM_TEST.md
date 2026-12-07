@@ -23,7 +23,7 @@ ket thuc, `EndCompressedStream()` gui `OPUS_END` va sink PCM gui lai
 | `OPUS_START` (type 10) | TCP :3333 | `[0]=channels, [1..2]=sample_rate LE` |
 | `OPUS_DATA` (type 11) | UDP :3334 | `[seq u16 LE][1 frame Opus]`, <=512 byte |
 | `OPUS_DATA` (fallback) | TCP :3333 | Cung frame Opus, trong khung `bt_link_packet_t` |
-| `OPUS_END` (type 12) | TCP :3333 | Het stream; WROOM phat not ring/hang doi, A2DP giu STREAMING them 10 s roi tu suspend |
+| `OPUS_END` (type 12) | TCP :3333 | Het stream; WROOM phat not ring/hang doi, A2DP VAN giu STREAMING (im lang) - khong tu suspend |
 | `PCM_STOP` (type 6) | TCP :3333 | Dung khan cap (ten cu, dung cho moi stream) |
 
 - `OPUS_DATA` di UDP khi S3 da biet IP WROOM (hoc tu TCP peer); mat datagram
