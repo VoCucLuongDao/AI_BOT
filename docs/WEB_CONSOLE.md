@@ -7,10 +7,18 @@ Toàn bộ cấu hình và giao tiếp nằm trên một trang web nhúng sẵn 
 
 1. Bật thiết bị → ESP32-S3 phát SoftAP **`AI_BOT`** (pass `123456789`).
 2. Điện thoại/PC kết nối AP đó → mở **http://192.168.4.1**.
-3. Web **chỉ** truy cập qua AP: mọi route `/` + `/api/*` đều qua `GuardApOnly`
-   (so local-addr của socket với IP netif `WIFI_AP_DEF`) → request tới IP STA
-   bị 403. Route `/ota`, `/assets` (OTA) không qua guard nên vẫn dùng được
-   trên STA. AP cho phép tối đa 4 client: WROOM + các thiết bị xem web.
+   Cũng có thể vào bằng **http://ai_bot.local** (`http://aibot.local`): mDNS
+   (`src/mdns/ai_bot_mdns.cc`) cộng thêm **DNS nội bộ trên cổng UDP 53**
+   (`src/mdns/ai_bot_dns.cc`). DHCP của AP cấp `192.168.4.1` làm DNS server
+   nên tên miền vẫn phân giải được cả khi máy khách tắt/không hỗ trợ mDNS
+   (Windows firewall chặn UDP 5353, Chrome “secure DNS”, Android cũ).
+   Nếu vẫn không vào được bằng tên: dùng IP, hoặc kiểm tra
+   `nslookup ai_bot.local 192.168.4.1` (phải trả `192.168.4.1`).
+3. Web truy cập được từ **cả AP và STA**: `GuardApOnly` hiện chỉ giữ tên
+   (luôn trả `ESP_OK`, không auth) nên từ mạng router vẫn mở được
+   `http://ai_bot.local` — mDNS trả A record theo IP của đúng interface nhận
+   query (AP → 192.168.4.1, STA → IP router). AP cho phép tối đa 4 client:
+   WROOM + các thiết bị xem web. Route `/ota`, `/assets` dùng chung httpd.
 
 ## Kiến trúc module (`src/web/`)
 
@@ -18,10 +26,13 @@ Toàn bộ cấu hình và giao tiếp nằm trên một trang web nhúng sẵn 
 |---|---|
 | `web_console.{h,cc}` | Ring buffer 200 dòng (mutex) + heap watchdog. API: `Notify`, `AiReply`, `UserText`, `Wroom`, `Snapshot`. Mọi dòng cũng mirror ra `ESP_LOG` nên `pio device monitor` vẫn xem được. |
 | `web_server.{h,cc}` | httpd :80 + route `/` và `/api/*`. Gọi `BtLink::Start()` (SoftAP + TCP :3333) và `OtaServer::Attach()` để share chung httpd với OTA/assets. |
+| `mdns/ai_bot_mdns.{h,cc}` | `mdns_init` + hostname `ai_bot` (`_http._tcp` port 80). Lỗi `mdns_service_add` chỉ WARN, hostname vẫn chạy. |
+| `mdns/ai_bot_dns.{h,cc}` | DNS nội bộ UDP :53 của AP: `ai_bot.local` / `aibot.local` / tên không `.local` → IP AP (192.168.4.1), tên khác → NXDOMAIN. Cứu các máy khách không dùng được mDNS. |
 | `index.html` | Single-file UI (vanilla JS, nhúng qua `EMBED_FILES`). Bố cục 2 cột đều nhau (chat | INPUT–OUTPUT–CAI DAT), panel TRANG THAI nằm dưới. Nguồn dữ liệu **chính là SSE `/api/events`**; `GET /api/state` chỉ poll **10 s/lần** làm fallback khi EventSource bị chặn/rớt (trước đây poll 2 s, vừa nặng httpd vừa làm nút đang bấm bị vẽ lại). |
 
-`web_server::Start()` được gọi trong `Application::Start()` **trước**
-`board.StartNetwork()` — web sẵn sàng ngay cả khi chưa có WiFi để user cấu hình.
+`web_server::Start()` được gọi trong `Application::Start()` **sau**
+`board.StartNetwork()` (lwIP/netif phải sẵn sàng trước `httpd_start` và `mdns_init`)
+— web sẵn sàng ngay cả khi STA chưa có IP vì AP `AI_BOT` đã bật.
 
 ## Bố cục (lấp đầy màn hình, giữ nguyên tỷ lệ khi zoom)
 
@@ -265,3 +276,29 @@ Handler block lâu: `/api/wifi/scan` (~3-4s) và `/api/wifi/try` (~12s) —
 `send_wait_timeout` đã nâng lên 15s. `/api/events` (SSE) là ngoại lệ: dùng async handler +
 task `web_sse` riêng (stack 6KB, prio 4, tối đa 1 task/client, AP tối đa
 4 client). `max_open_sockets` = 12 để SSE + API song song.
+
+## Không mở được `ai_bot.local`
+
+Thứ tự kiểm tra (theo log và theo máy khách):
+
+1. Log boot phải có **cả hai** dòng:
+   ```
+   I (xxx) ai_bot_mdns: mDNS started: http://ai_bot.local (AP AI_BOT 192.168.4.1)
+   I (xxx) ai_bot_dns: DNS noi bo: ai_bot.local/aibot.local -> 192.168.4.1 (AP AI_BOT)
+   ```
+   - `mDNS start failed: ...` → mDNS không chạy (hiếm; `mdns_init` lỗi bộ nhớ).
+     Không sao, DNS nội bộ vẫn phục vụ tên này trên AP.
+   - `bind UDP:53 loi errno=...` → cổng 53 đã bị chiếm (phải có server khác
+     đang chạy) → sửa xung đột rồi reboot.
+2. Máy khách **phải đang nối AP `AI_BOT`**. Từ mạng router (STA) chỉ mDNS
+   hoạt động, `192.168.4.1` không định tuyến được.
+3. Trên máy khách:
+   - Windows: `nslookup ai_bot.local 192.168.4.1` → phải trả `192.168.4.1`.
+     Nếu lệnh này đúng mà trình duyệt sai → do "secure DNS" của Chrome/Edge
+     (tắt) hoặc proxy hệ thống.
+   - Điện thoại: thử `ping ai_bot.local` / mở bằng IP. DNS nội bộ trả lời mọi
+     tên khác bằng NXDOMAIN nên tên lạ sẽ báo "không tìm thấy" ngay, không treo.
+4. Tên có dấu `_` (`ai_bot`) là hostname không hợp lệ theo RFC 1123; một số
+   resolver từ chối. DNS nội bộ của AP trả lời thêm `aibot.local`, `aibot`,
+   `ai_bot` (không `.local`) — dùng `http://aibot.local` nếu
+   `ai_bot.local` bị từ chối (chỉ trên AP, mDNS chỉ có `ai_bot`).

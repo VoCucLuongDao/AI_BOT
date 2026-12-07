@@ -35,6 +35,7 @@ set(SOURCES "audio/audio_codec.cc"
             "system/device_state_event.cc"
             "assets/assets.cc"
             "mdns/ai_bot_mdns.cc"
+            "mdns/ai_bot_dns.cc"
             "main.cc"
             )
 
