@@ -350,6 +350,8 @@ sequenceDiagram
 | Nói "Sofia" không thức | xem log `AFE in`/`AFE fetch` (mục 3): mức mic, size khung, ngưỡng | `afe_wake_word.cc` |
 | Wake word chỉ thức **1 lần** rồi thôi | mic mất mẫu do `i2s_channel_read` đọc theo dung lượng scratch (mục 5.1) → `AFE in` chỉ ~84 frames/5s thay vì ~155 | `selectable_audio_codec.cc` `Read()` |
 | Mic "câm" sau khi đổi trạng thái | `EnableVoiceProcessing`/`EnableWakeWordDetection` sai cặp | `audio_service.cc:520-560` |
+| `Mic clip: N/5s` / `opus ... dinh 32767` | gain mic quá nóng (mic gần nguồn/quạt) → méo trước Opus | AGC trong `Read()` (mục 13) |
+| AI chỉ nghe thấy nhiễu, `vad=1` liên tục | nền nhiễu lớn làm noise gate mở suốt | `Mic level` `zcr`/`crest`/`in rms` (mục 13) |
 | Trễ ~2 s | send queue đã đầy 40 packet (mất/buffer) | `MAX_SEND_PACKETS_IN_QUEUE` |
 
 ---
@@ -362,9 +364,62 @@ sequenceDiagram
 | Bật AEC trên thiết bị | `CONFIG_USE_DEVICE_AEC=y` + codec phải có kênh reference (board này **không có**) |
 | Bật VAD phía server | `CONFIG_USE_SERVER_AEC=y`, timestamp sẽ được đính vào packet v2 |
 | Nghe/xuống 16 kHz | đổi `AUDIO_INPUT/OUTPUT_SAMPLE_RATE` = 16000 (bớt resample) |
-| Tăng khả năng bắt âm xa (mic INMP441) | `input_gain_` trong `SelectableAudioCodec` (dB, mặc định **15**) và ngưỡng noise gate `kNgOpen`/`kNgClose`/`kNgFloor` cùng file; có soft limiter chống méo khi gần mic |
+| Tăng khả năng bắt âm xa (mic INMP441) | AGC tự chỉnh gain về ~-22 dBFS (`kAgcTargetRms`) trong `SelectableAudioCodec`; `input_gain_` (dB, mặc định **15**) là gain GỐC mà AGC lấy làm mốc, giới hạn -30…+12 dB; ngưỡng noise gate là tương đối (`kNgOpen`/`kNgClose`/`kNgFloor` + sàn nhiễu), có soft limiter chống méo khi gần mic |
 | Loa Bluetooth (WROOM) to hơn | `A2DP_OUTPUT_BOOST_PCT` trong `bt_a2dp.c` (mặc định **200** = +6 dB, kèm peak limiter) và `VOLUME_DEFAULT_PCT` = **100** |
 | Loa I2S nội bộ (MAX98357) to hơn | `output_volume_` (0-100) hoặc MCP `self.audio_speaker.set_volume` |
 | Tăng buffer chống mạng chậm | `MAX_SEND_PACKETS_IN_QUEUE`, `MAX_DECODE_PACKETS_IN_QUEUE` |
 | Đổi độ nhạy VAD | `AfeAudioProcessor::Initialize()`: `vad_mode`, `vad_min_noise_ms` |
 | Tắt NS cho nhẹ CPU | `afe_config->ns_init = false` |
+
+---
+
+## 13. Mic: AGC, noise gate và chẩn đoán nhiễu (S3)
+
+`SelectableAudioCodec::Read()` là nơi duy nhất biến I2S thô thành PCM cho cả
+wake word (AFE), ASR/AI server (Opus) và mic test. Thứ tự xử lý:
+
+1. chọn kênh INMP441 (score AC; kênh floating bị loại),
+2. band-pass: HP 200 Hz (bậc 2) → LP 4 kHz (bậc 4),
+3. **AGC** — đo RMS sau band-pass của từng block (~32 ms) rồi đặt gain =
+   `kAgcTargetRms / rms` (2500 ≈ −22 dBFS); giảm nhanh 0.5/block, tăng chậm
+   0.05/block và chỉ khi có tín hiệu thật; giới hạn −30…+12 dB quanh
+   `input_gain_` (15 dB). Nhờ vậy mic gần nguồn/quạt không bị gain cố định
+   15 dB đẩy lên clip, còn mic yếu/xa vẫn đủ to.
+4. **noise gate** (downward expander) sau AGC: envelope `|y|` có hysteresis;
+   ngưỡng mở = `max(300, sàn×2.5)`, đóng = `max(120, sàn×1.5)`. "Sàn" bám
+   xuống ~4 ms và bám lên ~20 s nên chỉ theo mức nền; tiếng nói không kéo
+   ngưỡng lên kịp. Khi đóng gain = 0.03 (−30 dB) — không bao giờ câm hẳn.
+5. **soft limiter** trên 26000 (hệ số 1/4) thay hard clamp → gain lớn vẫn
+   không méo hai bậc.
+6. lưu waveform cho `/api/mic/signal` + log chẩn đoán 5 s/lần.
+
+### Đọc dòng `Mic level`
+
+```
+Mic level: gain -12.9 dB (base 15.0) in rms 11700 band rms 11600 peak 41000 zcr 0.05 crest 3.5 gate 0.03 floor 3900
+```
+
+| Trường | Ý nghĩa |
+|---|---|
+| `gain` | gain AGC đang dùng (âm = đang giảm vì nguồn quá to) |
+| `in rms` / `band rms` | RMS trước / sau band-pass, trên tín hiệu **trước** gain. Lệch nhiều → hum/rumble tần thấp (đã bị HP cắt) |
+| `peak` | đỉnh trước gain |
+| `zcr` | tỉ lệ đổi dấu/sample: **> 0.25** = nhiễu trắng/điện, **0.02–0.1** = giọng nói |
+| `crest` | peak/RMS: **1.5–3** = nhiễu đều/điện, **8–15** = giọng nói |
+| `gate` | 1.00 = cổng mở, 0.03 = đang nén |
+| `floor` | sàn nhiễu hiện tại (đơn vị 16-bit, sau AGC) |
+
+`Mic clip: N/5s` (WARN) = số sample chạm ±32767 trong 5 s; > 0 nghĩa là vẫn
+còn méo trước Opus.
+
+### Khi "vẫn còn nhiễu"
+
+- `in rms` ~11–16 k (−9 dBFS ≈ 111 dB SPL với INMP441) lúc **không nói** gần
+  như chắc chắn là nhiễu điện/I2S/nguồn, không phải tiếng phòng. Kiểm tra:
+  chân L/R của INMP441 phải nối cứng GND hoặc VDD (**không thả nổi** — slot
+  kia thành nhiễu toàn dải), cấp S3 bằng pin dự phòng thay vì sạc USB, dây
+  SCK/WS ngắn và thêm 100 nF sát VDD–GND của mic.
+- `zcr` cao + `crest` ~2 → nhiễu điện: firmware chỉ nén được lúc im lặng, lúc
+  nói phải xử lý phần cứng hoặc bật NS của esp-sr (`afe_config->ns_init`).
+- `vad=1` liên tục trong log `AFE fetch` là dấu hiệu nền nhiễu đủ lớn để VAD
+  coi là tiếng nói → server nhận toàn nhiễu.

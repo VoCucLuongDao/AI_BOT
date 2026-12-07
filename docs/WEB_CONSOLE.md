@@ -92,8 +92,10 @@ status + ô nhập chat).
 - Nút **Connect** gọi `bleconnect()`: nút của đúng thiết bị đó hiện **"Dang ket noi..."** và
   bị khoá, các nút Connect khác cũng khoá, cho tới khi `/api/state` báo `bt.a2dp=true`
   (thành công), WROOM báo `cm02-event:connect-failed` (`ble.pending=false`), hoặc hết
-  `BLE_CONNECT_TIMEOUT_MS` = 40 s. Backend trả `ok` ngay khi đã gửi lệnh sang WROOM nên
+  `BLE_CONNECT_TIMEOUT_MS` = 75 s. Backend trả `ok` ngay khi đã gửi lệnh sang WROOM nên
   **không** được reset nút theo phản hồi HTTP (trước đây nút trở lại "Connect" tức thì).
+  75 s = 4 lần page của WROOM (10 + 10 + 10 + 20 s) + 3 s nghỉ + AVDTP; bản 40 s trước
+  đây báo "thất bại" đúng lúc lần page thứ 4 vừa kết nối xong (WROOM đã lên A2DP thật).
 - Nút **Disconnect** trong OUTPUT đi qua `bledisconnect()`: khoá nút bằng
   `wroomDisconnectPending` (có **watchdog 12 s**, và `api()` có timeout 15 s nên fetch treo
   không giữ cờ mãi), chờ `bt.a2dp=false` tối đa 8 s rồi luôn mở khoá.
@@ -173,7 +175,7 @@ Danh sách chia làm 2 chỗ đúng theo bố cục UI:
 - **Connect** (`bleconnect()`): đặt `bleConnectPendingName`, vẽ lại danh sách để đúng dòng
   đó hiện "Dang ket noi..." (disabled) và mọi nút Connect khác bị khoá; sau đó poll
   `/api/state` mỗi 700 ms tới khi `bt.a2dp=true` (thành công), `ble.pending=false`
-  (WROOM báo `cm02-event:connect-failed`) hoặc hết 40 s. Khi đang kết nối ở view
+  (WROOM báo `cm02-event:connect-failed`) hoặc hết 75 s. Khi đang kết nối ở view
   **CAI DAT > BLE** thì ở lại view đó (thiết bị mới chưa có trong `ble.saved`), chỉ
   chuyển sang danh sách đã lưu khi kết nối xong.
 - **Disconnect** (`bledisconnect()`) khoá nút bằng `wroomDisconnectPending` và

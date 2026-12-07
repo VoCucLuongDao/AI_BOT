@@ -135,6 +135,14 @@ Key dependencies include:
 - Language support is configurable (default: Vietnamese / vi-VN)
 - Assets are embedded during build process
 - PSRAM is required for proper operation
+- **Internal SRAM is the scarce resource**, not PSRAM. `CONFIG_SPIRAM_MALLOC_ALWAYSINTERNAL=1024`
+  means `malloc` keeps small blocks internal, so anything big and long-lived
+  (audio rings, task stacks, wave history) must be explicit
+  `heap_caps_malloc(..., MALLOC_CAP_SPIRAM)`. The symptom of violating this is
+  `EspUdp: Send failed: errno=12` (lwIP `ENOMEM`) even though
+  `free sram:` still shows ~80 KB — what matters is `largest:` (biggest
+  contiguous block). `SystemInfo::PrintHeapStats()` prints
+  `free sram / largest / minimal sram | psram free / largest` for that reason.
 - AFE wake word is used by default for ESP32-S3
 - **`SelectableAudioCodec::Read()` must read exactly `need` bytes from I2S**,
   never `rx_scratch_size_` (that is only the capacity, and it grows to the mic

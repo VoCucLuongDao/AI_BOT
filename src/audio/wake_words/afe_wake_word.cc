@@ -337,6 +337,12 @@ void AfeWakeWord::SnapshotWakeHistory() {
     if (wake_history_ == nullptr || wake_history_count_ == 0) {
         return;   /* fallback deque da duoc StoreWakeWordData() do san */
     }
+    if (wake_encode_running_) {
+        /* Task encode cua lan detect TRUOC dang doc wake_word_pcm_:
+         * khong duoc clear/ghi de (va lan detect nay cung bi
+         * EncodeWakeWordData() bo qua). */
+        return;
+    }
     wake_word_pcm_.clear();
     const size_t chunk = 512;   /* cung kich thuoc fetch de Opus framing deu */
     const size_t start = (wake_history_head_ + wake_history_cap_ - wake_history_count_) %
