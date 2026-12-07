@@ -166,24 +166,33 @@ bool MqttProtocol::SendAudio(std::unique_ptr<AudioStreamPacket> packet) {
         return false;
     }
 
-    std::string nonce(aes_nonce_);
-    *(uint16_t*)&nonce[2] = htons(packet->payload.size());
-    *(uint32_t*)&nonce[8] = htonl(packet->timestamp);
-    *(uint32_t*)&nonce[12] = htonl(++local_sequence_);
-
-    std::string encrypted;
-    encrypted.resize(aes_nonce_.size() + packet->payload.size());
-    memcpy(encrypted.data(), nonce.data(), nonce.size());
+    /* Buffer tai su dung (tx_buf_ = nonce || ciphertext). Truoc day moi goi
+     * (~50 goi/s) cap 2 std::string roi free -> churn heap + phan manh
+     * internal RAM, dung luc heap dang cang (TLS/lwIP) thi Send loi
+     * errno=12. resize xuong khong realloc nen sau goi lon dau tien khong
+     * con cap phat nua. */
+    const size_t nonce_len = aes_nonce_.size();
+    const size_t payload_len = packet->payload.size();
+    const size_t need = nonce_len + payload_len;
+    if (tx_buf_.capacity() < need) {
+        tx_buf_.reserve(need);
+    }
+    tx_buf_.resize(need);
+    uint8_t* nonce = reinterpret_cast<uint8_t*>(&tx_buf_[0]);
+    memcpy(nonce, aes_nonce_.data(), nonce_len);
+    *(uint16_t*)(nonce + 2) = htons(payload_len);
+    *(uint32_t*)(nonce + 8) = htonl(packet->timestamp);
+    *(uint32_t*)(nonce + 12) = htonl(++local_sequence_);
 
     size_t nc_off = 0;
     uint8_t stream_block[16] = {0};
-    if (mbedtls_aes_crypt_ctr(&aes_ctx_, packet->payload.size(), &nc_off, (uint8_t*)nonce.c_str(), stream_block,
-        (uint8_t*)packet->payload.data(), (uint8_t*)&encrypted[nonce.size()]) != 0) {
+    if (mbedtls_aes_crypt_ctr(&aes_ctx_, payload_len, &nc_off, nonce, stream_block,
+        (uint8_t*)packet->payload.data(), nonce + nonce_len) != 0) {
         ESP_LOGE(TAG, "Failed to encrypt audio data");
         return false;
     }
 
-    return udp_->Send(encrypted) > 0;
+    return udp_->Send(tx_buf_) > 0;
 }
 
 void MqttProtocol::CloseAudioChannel() {

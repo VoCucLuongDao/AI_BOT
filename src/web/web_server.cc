@@ -1097,7 +1097,10 @@ esp_err_t Start() {
     config.send_wait_timeout = 15;
     config.recv_wait_timeout = 10;
     config.max_open_sockets = 7;
-    config.max_uri_handlers = 24;
+    /* 22 route web + 4 route OTA (ota_server) = 26 handler: de 24 thi 2
+     * route OTA cuoi (/assets, /assets_upload) khong dang ky duoc ->
+     * log "httpd_uri: no slots left". */
+    config.max_uri_handlers = 32;
     config.lru_purge_enable = true;
 
     esp_err_t err = httpd_start(&g_server, &config);

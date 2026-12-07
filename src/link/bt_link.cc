@@ -34,7 +34,14 @@ constexpr int kQueueLen = 8;
 constexpr int kStatusQueueLen = 24;
 constexpr int kCommandRetryGapMs = 500;
 constexpr int64_t kReplyTimeoutUs = 8 * 1000 * 1000;
-constexpr int64_t kRemoteBusyTimeoutUs = 60 * 1000 * 1000;
+/* lenh connect (quet + 4 lan page) co the chiem ~55 s tren WROOM; giu co
+ * "busy" lau hon the de S3 khong retry lenh lap trong luc WROOM dang lam. */
+constexpr int64_t kRemoteBusyTimeoutUs = 120 * 1000 * 1000;
+/* WROOM gui heartbeat moi 2 s. Khi A2DP dang stream, coex co the nghen
+ * chieu TX cua Wi-Fi vai giay (da thay 15 s khong goi nao den S3 -> S3 tu
+ * dong session va mat trang thai A2DP). 45 s chi de don session chet that:
+ * WROOM reconnect lai thi accept() tu dong thay socket cu. */
+constexpr int64_t kHeartbeatTimeoutUs = 45 * 1000 * 1000;
 
 QueueHandle_t g_tx_queue;
 QueueHandle_t g_rx_queue;
@@ -310,7 +317,9 @@ void OnWifiEvent(void*, esp_event_base_t base, int32_t id, void*) {
         ESP_LOGI(TAG, "SoftAP AI_BOT san sang tai 192.168.4.1");
     } else if (id == WIFI_EVENT_AP_STOP) {
         g_ap_started = false;
-        ESP_LOGW(TAG, "SoftAP AI_BOT da dung");
+        /* Boot: driver restart AP 1 lan khi doi mode STA->AP|STA (CSA sang
+         * kenh cua STA). Khong phai loi -> INFO de khong doa nguoi doc log. */
+        ESP_LOGI(TAG, "SoftAP AI_BOT dung (driver restart AP)");
     }
 }
 
@@ -467,7 +476,7 @@ void BtLinkServerTask(void*) {
             const bool busy_timeout =
                 remote_busy && now - busy_since_us > kRemoteBusyTimeoutUs;
             const bool heartbeat_timeout =
-                !remote_busy && now - last_packet_us > 15 * 1000 * 1000;
+                !remote_busy && now - last_packet_us > kHeartbeatTimeoutUs;
             if (busy_timeout || heartbeat_timeout) {
                 ESP_LOGW(TAG, "WROOM %s timeout; closing stale TCP session",
                          busy_timeout ? "command-busy" : "heartbeat");

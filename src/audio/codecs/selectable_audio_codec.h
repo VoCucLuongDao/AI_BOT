@@ -92,6 +92,16 @@ private:
     float ng_env_ = 0.0f;              /* envelope bien do (16-bit scale) */
     float ng_gain_ = 0.0f;             /* gain gate hien tai (muot) */
     bool ng_open_ = false;             /* trang thai cong */
+    /* San nhieu cua cong (bien do SAU AGC, TRUOC gate): nguong mo/dong =
+     * max(hang so, san x 2.5 / 1.5). San bam xuong nhanh (~4 ms) va bam len
+     * rat cham (~20 s) nen chi theo muc on NEN, khong theo tieng noi. */
+    float ng_floor_ = 0.0f;
+    /* AGC thay gain co dinh 15 dB: do RMS sau band-pass cua tung block roi
+     * chinh gain (muot per-sample) ve ~kAgcTargetRms (-22 dBFS). Mic gan
+     * nguon/quat co nen manh truoc day bi gain 15 dB day len -> clip + meo;
+     * mic yeu/xa thi lai khong du to. */
+    float agc_target_ = 0.0f;          /* 0 = chua khoi tao */
+    float agc_cur_ = 0.0f;             /* gain dang ap dung (muot) */
     float mic_gain_linear_ = 1.0f;    /* gain tuyen tinh, cache theo dB */
     float mic_gain_db_ = -1.0f;       /* gia tri dB lan cache gan nhat */
     /* Scratch buffer doc I2S: cap 1 lan, dung lai moi Read. Tranh malloc/

@@ -3,6 +3,7 @@
 
 #include <esp_log.h>
 #include <esp_timer.h>
+#include <algorithm>
 #include <cmath>
 #include <sstream>
 
@@ -23,6 +24,10 @@
 #define WAKE_WORD_DIAG_INTERVAL_US (5LL * 1000 * 1000)
 #endif
 
+/* AFE luon xuat 16 kHz mono; giu 2 s lich su de gui kem khi detect. */
+static constexpr int kWakeHistoryRate = 16000;
+static constexpr int kWakeHistorySeconds = 2;
+
 AfeWakeWord::AfeWakeWord()
     : afe_data_(nullptr),
       wake_word_pcm_(),
@@ -42,6 +47,10 @@ AfeWakeWord::~AfeWakeWord() {
 
     if (wake_word_encode_task_buffer_ != nullptr) {
         heap_caps_free(wake_word_encode_task_buffer_);
+    }
+
+    if (wake_history_ != nullptr) {
+        heap_caps_free(wake_history_);
     }
 
     if (models_ != nullptr) {
@@ -150,6 +159,15 @@ void AfeWakeWord::Feed(const std::vector<int16_t>& data) {
         return;
     }
 
+    /* Gate: chi feed khi detection THUC SU dang chay. Sau khi detect,
+     * AudioDetectionTask goi Stop() (xoa co) nhung AudioInputTask van goi
+     * Feed() (audio_service.cc chi kiem tra AS_EVENT_WAKE_WORD_RUNNING cua
+     * no, duoc xoa tre hon ~1 vong lap) -> vai feed 32 ms bi day vao AFE da
+     * reset_buffer -> buffer lech khung, feed/fetch mat nhip. */
+    if ((xEventGroupGetBits(event_group_) & DETECTION_RUNNING_EVENT) == 0) {
+        return;
+    }
+
     /* Chan doan 1: so sample moi lan feed PHAI bang get_feed_chunksize().
      * ReadAudioData() resample 24 kHz -> 16 kHz nen neu resampler tra ve
      * 511/513 thay vi 512 thi AFE doc le khung -> khong bao gio detect.
@@ -190,9 +208,13 @@ void AfeWakeWord::Feed(const std::vector<int16_t>& data) {
         if (s_log_us == 0) s_log_us = now;
         if (now - s_log_us >= WAKE_WORD_DIAG_INTERVAL_US) {
             const double rms = s_samples ? std::sqrt(s_sum_sq / (double)s_samples) : 0.0;
-            ESP_LOGI(TAG, "AFE in: %lu frames/%llus size=%u rms=%.0f peak=%ld",
-                     (unsigned long)s_calls,
-                     (unsigned long long)((now - s_log_us) / 1000),
+            const double secs = (double)(now - s_log_us) / 1000000.0;
+            /* feeds/s la chi so quyet dinh: 48 kHz stereo I2S phai cho
+             * ~31 feed/s (512 mau @16 kHz). Tut ~24 = mat mau (Read I2S
+             * block sai do dai) -> wakenet gan nhu khong khop. */
+            ESP_LOGI(TAG, "AFE in: %lu frames / %.2f s (%.1f feeds/s) size=%u rms=%.0f peak=%ld",
+                     (unsigned long)s_calls, secs,
+                     secs > 0.0 ? (double)s_calls / secs : 0.0,
                      (unsigned)data.size(), rms, (long)s_peak);
             s_log_us = now;
             s_calls = 0;
@@ -217,6 +239,26 @@ void AfeWakeWord::AudioDetectionTask() {
     auto feed_size = afe_iface_->get_feed_chunksize(afe_data_);
     ESP_LOGI(TAG, "Audio detection task started, feed size: %d fetch size: %d",
         feed_size, fetch_size);
+
+    /* Vong dem lich su am thanh cho server (2 s @16 kHz = 64 KB): dat o
+     * PSRAM vi internal RAM chi con ~80 KB free, khong the giu 64 KB khoi
+     * lien tuc. Cap o day (khong phai Initialize) de chac chan AFE da san
+     * sang va log nam sau "Audio detection task started". */
+    if (wake_history_ == nullptr) {
+        const size_t want = static_cast<size_t>(kWakeHistoryRate) * kWakeHistorySeconds;
+        wake_history_ = static_cast<int16_t*>(
+            heap_caps_malloc(want * sizeof(int16_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+        if (wake_history_ != nullptr) {
+            wake_history_cap_ = want;
+            wake_history_head_ = 0;
+            wake_history_count_ = 0;
+            ESP_LOGI(TAG, "Wake word history ring: %u sample (%.1f s) o PSRAM",
+                     (unsigned)wake_history_cap_,
+                     (double)wake_history_cap_ / kWakeHistoryRate);
+        } else {
+            ESP_LOGW(TAG, "Khong cap duoc PSRAM cho wake word history; dung deque (~2 s internal RAM)");
+        }
+    }
 
     int64_t diag_log_us = 0;
     int diag_fetches = 0;
@@ -266,6 +308,9 @@ void AfeWakeWord::AudioDetectionTask() {
         if (res->wakeup_state == WAKENET_DETECTED) {
             Stop();
             last_detected_wake_word_ = wake_words_[res->wakenet_model_index - 1];
+            /* Lich su vong dem -> deque cho EncodeWakeWordData(). Lam truoc
+             * callback vi callback trigger encode ngay. */
+            SnapshotWakeHistory();
 
             if (wake_word_detected_callback_) {
                 wake_word_detected_callback_(last_detected_wake_word_);
@@ -274,8 +319,48 @@ void AfeWakeWord::AudioDetectionTask() {
     }
 }
 
+void AfeWakeWord::PushWakeHistory(const int16_t* data, size_t samples) {
+    if (wake_history_ == nullptr || data == nullptr || samples == 0 ||
+        wake_history_cap_ == 0) {
+        return;
+    }
+    for (size_t i = 0; i < samples; ++i) {
+        wake_history_[wake_history_head_] = data[i];
+        wake_history_head_ = (wake_history_head_ + 1) % wake_history_cap_;
+        if (wake_history_count_ < wake_history_cap_) {
+            ++wake_history_count_;
+        }
+    }
+}
+
+void AfeWakeWord::SnapshotWakeHistory() {
+    if (wake_history_ == nullptr || wake_history_count_ == 0) {
+        return;   /* fallback deque da duoc StoreWakeWordData() do san */
+    }
+    wake_word_pcm_.clear();
+    const size_t chunk = 512;   /* cung kich thuoc fetch de Opus framing deu */
+    const size_t start = (wake_history_head_ + wake_history_cap_ - wake_history_count_) %
+                         wake_history_cap_;
+    for (size_t off = 0; off < wake_history_count_; off += chunk) {
+        const size_t n = std::min(chunk, wake_history_count_ - off);
+        std::vector<int16_t> frame(n);
+        for (size_t i = 0; i < n; ++i) {
+            frame[i] = wake_history_[(start + off + i) % wake_history_cap_];
+        }
+        wake_word_pcm_.emplace_back(std::move(frame));
+    }
+}
+
 void AfeWakeWord::StoreWakeWordData(const int16_t* data, size_t samples) {
-    // store audio data to wake_word_pcm_
+    if (data == nullptr || samples == 0) {
+        return;
+    }
+    if (wake_history_ != nullptr) {
+        /* Duong chinh: chi ghi vao vong PSRAM, khong cap phat gi. */
+        PushWakeHistory(data, samples);
+        return;
+    }
+    /* Fallback khi khong co PSRAM: giu nguyen cach cu (deque ~2 s). */
     wake_word_pcm_.emplace_back(std::vector<int16_t>(data, data + samples));
     // keep about 2 seconds of data, detect duration is 30ms (sample_rate == 16000, chunksize == 512)
     while (wake_word_pcm_.size() > 2000 / 30) {
@@ -284,6 +369,18 @@ void AfeWakeWord::StoreWakeWordData(const int16_t* data, size_t samples) {
 }
 
 void AfeWakeWord::EncodeWakeWordData() {
+    if (wake_encode_running_) {
+        /* Lan detect truoc chua encode xong: bo qua nhung VAN phai day
+         * sentinel rong, neu khong PopWakeWordPacket() (vong while o
+         * Application::OnWakeWordDetected) se block vo han. */
+        ESP_LOGW(TAG, "Encode wake word dang chay; bo qua lan detect nay");
+        std::lock_guard<std::mutex> lock(wake_word_mutex_);
+        wake_word_opus_.push_back(std::vector<uint8_t>());
+        wake_word_cv_.notify_all();
+        return;
+    }
+    wake_encode_running_ = true;
+
     const size_t stack_size = 4096 * 7;
     wake_word_opus_.clear();
     if (wake_word_encode_task_stack_ == nullptr) {
@@ -316,12 +413,22 @@ void AfeWakeWord::EncodeWakeWordData() {
             auto end_time = esp_timer_get_time();
             ESP_LOGI(TAG, "Encode wake word opus %d packets in %ld ms", packets, (long)((end_time - start_time) / 1000));
 
+            this_->wake_encode_running_ = false;
             std::lock_guard<std::mutex> lock(this_->wake_word_mutex_);
             this_->wake_word_opus_.push_back(std::vector<uint8_t>());
             this_->wake_word_cv_.notify_all();
         }
         vTaskDelete(NULL);
     }, "encode_wake_word", stack_size, this, 2, wake_word_encode_task_stack_, wake_word_encode_task_buffer_);
+
+    if (wake_word_encode_task_ == nullptr) {
+        /* Khong tao duoc task: mo khoa + tra sentinel de khong treo caller. */
+        ESP_LOGE(TAG, "Khong tao duoc task encode wake word");
+        wake_encode_running_ = false;
+        std::lock_guard<std::mutex> lock(wake_word_mutex_);
+        wake_word_opus_.push_back(std::vector<uint8_t>());
+        wake_word_cv_.notify_all();
+    }
 }
 
 bool AfeWakeWord::GetWakeWordOpus(std::vector<uint8_t>& opus) {

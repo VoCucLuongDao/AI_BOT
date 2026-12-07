@@ -831,8 +831,16 @@ void Application::OnWakeWordDetected() {
         ESP_LOGI(TAG, "Wake word detected: %s", wake_word.c_str());
 #if CONFIG_SEND_WAKE_WORD_DATA
         // Encode and send the wake word data to the server
+        int sent = 0;
         while (auto packet = audio_service_.PopWakeWordPacket()) {
             protocol_->SendAudio(std::move(packet));
+            /* 62 goi ~1.2 KB (2 s @16 kHz, complexity 0) ban ra lien tuc lam
+             * nghen UDP/lwIP + chiem CPU task chinh ngay truoc khi mo kenh
+             * -> mat goi dau va chu ky "xac nhan" cua server. Nghi 2 ms moi
+             * 8 goi (~15 KB/s) la du de khong con mat goi. */
+            if ((++sent % 8) == 0) {
+                vTaskDelay(pdMS_TO_TICKS(2));
+            }
         }
         // Set the chat state to wake word detected
         protocol_->SendWakeWordDetected(wake_word);
@@ -1148,8 +1156,14 @@ void Application::WakeWordInvoke(const std::string& wake_word) {
 #if CONFIG_USE_AFE_WAKE_WORD || CONFIG_USE_CUSTOM_WAKE_WORD
         // Encode and send the wake word data to the server (voice mode only)
         if (mic_enabled_ && !mic_test_enabled_) {
+            int sent = 0;
             while (auto packet = audio_service_.PopWakeWordPacket()) {
                 protocol_->SendAudio(std::move(packet));
+                /* Xem ghi chu o OnWakeWordDetected(): nghi 2 ms moi 8 goi
+                 * de khong ban ~62 goi UDP cung luc lam nghen lwIP. */
+                if ((++sent % 8) == 0) {
+                    vTaskDelay(pdMS_TO_TICKS(2));
+                }
             }
         }
         // Set the chat state to wake word detected

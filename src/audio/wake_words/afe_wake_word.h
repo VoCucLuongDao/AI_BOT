@@ -52,8 +52,22 @@ private:
     std::deque<std::vector<uint8_t>> wake_word_opus_;
     std::mutex wake_word_mutex_;
     std::condition_variable wake_word_cv_;
+    /* Lich su 2 s truoc khi detect (16 kHz) giu trong vong dem PSRAM: thay
+     * deque<vector> (moi fetch 32 ms cap 1 khoi internal RAM, 62 khoi/2 s)
+     * -> het churn heap va khong an internal SRAM. Chi snapshot sang deque
+     * 1 lan luc DETECTED de EncodeWakeWordData() giu nguyen API cu. */
+    int16_t* wake_history_ = nullptr;
+    size_t wake_history_cap_ = 0;     /* so sample */
+    size_t wake_history_head_ = 0;
+    size_t wake_history_count_ = 0;
+    /* Chan 2 lan encode chong nhau: moi lan detect lai tao task encode moi,
+     * 2 task cung day vao wake_word_opus_ -> goi Opus cua lan truoc bi tron
+     * vao lan sau, server nhan audio rac. */
+    bool wake_encode_running_ = false;
 
     void StoreWakeWordData(const int16_t* data, size_t size);
+    void PushWakeHistory(const int16_t* data, size_t samples);
+    void SnapshotWakeHistory();
     void AudioDetectionTask();
 };
 

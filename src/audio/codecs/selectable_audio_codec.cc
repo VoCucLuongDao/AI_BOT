@@ -520,16 +520,37 @@ float SelectableAudioCodec::LinearInputGain() const {
  * doi. He so per-sample: attack ~2 ms, release ~80 ms; gain muot nhanh
  * khi mo, cham khi dong de khong cat duoi tu.
  *
- * Luu y: envelope tinh SAU gain (x5.6 o tren), nen nguong tuyet doi nay
- * tuong ung bien do raw nho hon truoc ~2.8x -> bat duoc giong xa hon.
- * Ha them open/close + nang floor de tieng noi nho khong bi ne mat. */
-static constexpr float kNgOpen      = 300.0f;   /* envelope > nay -> mo cong */
-static constexpr float kNgClose     = 120.0f;   /* envelope < nay -> dong */
-static constexpr float kNgFloor     = 0.05f;    /* gain khi dong (~-26 dB) */
+ * Luu y: envelope tinh SAU gain, nen nguong tuyet doi nay tuong ung bien do
+ * raw nho hon truoc ~2.8x -> bat duoc giong xa hon.
+ * VAN DE da gap: khi mic co nhieu NEN manh (mic gan quat/nguon, raw rms
+ * ~11-16k = -9 dBFS) thi nguong co dinh 300 luon bi vuot -> cong MO SUOT,
+ * AI server va mic test chi nhan nhieu. Vi vay nguong thuc te =
+ * max(hang so duoi day, san nhieu dong x 2.5/1.5): san chi bam len rat
+ * cham (~20 s) nen tieng noi khong keo nguong len theo kip. */
+static constexpr float kNgOpen      = 300.0f;   /* nguong mo toi thieu */
+static constexpr float kNgClose     = 120.0f;   /* nguong dong toi thieu */
+static constexpr float kNgFloor     = 0.03f;    /* gain khi dong (~-30 dB) */
 static constexpr float kNgEnvAtk    = 0.05f;    /* envelope bam len */
 static constexpr float kNgEnvRel    = 0.0008f;  /* envelope tut cham */
 static constexpr float kNgGainAtk   = 0.4f;     /* gain mo cong nhanh */
 static constexpr float kNgGainRel   = 0.001f;   /* gain dong cong cham */
+static constexpr float kNgFloorDown = 0.01f;    /* san bam xuong (~4 ms) */
+static constexpr float kNgFloorUp   = 0.000002f;/* san bam len (~20 s) */
+
+/* AGC mic (thay gain co dinh 15 dB):
+ *  - do RMS SAU band-pass cua block vua doc (truoc gain) -> sai so 1 block
+ *    (~32 ms) khong dang ke;
+ *  - gain giam nhanh (0.5/block) khi qua to, tang cham (0.05/block) va chi
+ *    khi co tin hieu that -> im lang khong lam gain tu tang (khong keo
+ *    nhieu nen len);
+ *  - gioi han -30 dB .. +12 dB quanh gain goc (input_gain_ = 15 dB). */
+static constexpr float kAgcTargetRms = 2500.0f;  /* ~-22 dBFS */
+static constexpr float kAgcFloorRaw  = 150.0f;   /* duoi muc nay = im lang */
+static constexpr float kAgcMinRel    = 0.0316f;  /* -30 dB so voi gain goc */
+static constexpr float kAgcMaxRel    = 3.9811f;  /* +12 dB so voi gain goc */
+static constexpr float kAgcDown      = 0.5f;     /* bam xuong nhanh */
+static constexpr float kAgcUp        = 0.05f;    /* bam len cham */
+static constexpr float kAgcSmooth    = 0.0015f;  /* muot gain per-sample */
 
 /* Bo dem clip mic (static: doc/ghi trong Read, tranh member cho 1 counter). */
 static uint32_t s_mic_clipped;
@@ -622,6 +643,15 @@ int SelectableAudioCodec::Read(int16_t* dest, int samples) {
         mic_gain_db_ = input_gain_;
     }
     const float gain = mic_gain_linear_;
+    /* AGC: khoi tao bang gain goc, gioi han theo gain goc hien tai (UART co
+     * the doi input_gain_ luc dang chay). */
+    if (agc_target_ <= 0.0f) {
+        agc_target_ = gain;
+        agc_cur_ = gain;
+    }
+    const float agc_min = gain * kAgcMinRel;
+    const float agc_max = gain * kAgcMaxRel;
+    agc_target_ = std::clamp(agc_target_, agc_min, agc_max);
     const int frames = std::min(samples, got / 2);
 
     /* INMP441 chi xuat data tren 1 slot (L/R=GND -> trai, =VDD -> phai);
@@ -721,6 +751,11 @@ int SelectableAudioCodec::Read(int16_t* dest, int samples) {
         biquad(mic_lp_,  false, 4000.0f, 0.54119610f);
         biquad(mic_lp2_, false, 4000.0f, 1.30656296f);
     }
+    float sum_sq = 0.0f;     /* nang luong SAU band-pass (AGC) */
+    float in_sq = 0.0f;      /* nang luong TRUOC band-pass (chan doan hum) */
+    float raw_peak = 0.0f;
+    float prev_lp2 = 0.0f;
+    int zc = 0;
     for (int i = 0; i < frames; ++i) {
         /* Kenh da chon o tren (mic that, khong phai slot floating).
          * Scale: raw 32-bit >>8 = sample 24-bit (+-8.4 trieu) -> phai >>8
@@ -745,23 +780,42 @@ int SelectableAudioCodec::Read(int16_t* dest, int samples) {
                           mic_lp2_.a2 * mic_lp2_.y2;
         mic_lp2_.x2 = mic_lp2_.x1; mic_lp2_.x1 = lp;
         mic_lp2_.y2 = mic_lp2_.y1; mic_lp2_.y1 = lp2;
-        const float y = lp2 * gain;
+        /* Do muc tin hieu goc (truoc gain) cho AGC + chan doan nhieu:
+         * sum_sq = sau band-pass, in_sq = truoc band-pass (chenh nhieu =
+         * hum tan thap), zc = so lan doi dau (>0.25 = nhieu trang/dien,
+         * ~0.02-0.1 = giong noi). */
+        sum_sq += lp2 * lp2;
+        in_sq += x * x;
+        if ((lp2 >= 0.0f) != (prev_lp2 >= 0.0f)) {
+            ++zc;
+        }
+        prev_lp2 = lp2;
+        const float abs_lp2 = std::fabs(lp2);
+        if (abs_lp2 > raw_peak) raw_peak = abs_lp2;
+        /* Gain AGC muot per-sample (~28 ms) de khong nghe "bac thang". */
+        agc_cur_ += (agc_target_ - agc_cur_) * kAgcSmooth;
+        const float y = lp2 * agc_cur_;
         /* Noise gate: envelope tren |y|, hysteresis open/close, gain
-         * muot 2 chieu. Tieng phong/quat bi nen -34 dB -> AI server va
+         * muot 2 chieu. Tieng phong/quat bi nen -30 dB -> AI server va
          * WROOM khong nhan nhieu san. */
         const float a = std::fabs(y);
+        if (ng_floor_ <= 0.0f) {
+            ng_floor_ = a;      /* sample dau tien: lay luon lam san */
+        }
+        ng_floor_ += (a - ng_floor_) *
+                     (a < ng_floor_ ? kNgFloorDown : kNgFloorUp);
         ng_env_ += (a - ng_env_) * (a > ng_env_ ? kNgEnvAtk : kNgEnvRel);
-        if (ng_env_ >= kNgOpen) {
+        if (ng_env_ >= std::max(kNgOpen, ng_floor_ * 2.5f)) {
             ng_open_ = true;
-        } else if (ng_env_ <= kNgClose) {
+        } else if (ng_env_ <= std::max(kNgClose, ng_floor_ * 1.5f)) {
             ng_open_ = false;
         }
         const float ng_target = ng_open_ ? 1.0f : kNgFloor;
         ng_gain_ += (ng_target - ng_gain_) *
                     (ng_target > ng_gain_ ? kNgGainAtk : kNgGainRel);
-        /* Soft limiter thay cho hard clamp: gain 15 dB lam giong noi GAN rat
-         * manh, hard clamp gay meo cung (hai bac) -> ASR kem. Tren nguong
-         * 26000 nen he so 1/4 (toi 32767 khi input ~53000), duoi nguong giu
+        /* Soft limiter thay cho hard clamp: gain lam giong noi GAN rat manh,
+         * hard clamp gay meo cung (hai bac) -> ASR kem. Tren nguong 26000
+         * nen he so 1/4 (toi 32767 khi input ~53000), duoi nguong giu
          * nguyen nen tieng xa khong bi anh huong. */
         float v = y * ng_gain_;
         constexpr float kSoftKnee = 26000.0f;
@@ -781,17 +835,70 @@ int SelectableAudioCodec::Read(int16_t* dest, int samples) {
         dest[i] = out;
     }
     StoreMicWaveform(dest, static_cast<size_t>(frames));
-    /* Rate-limit ~5 s: bao so sample clip tich luy (0 = khong clip). */
+    /* Cap nhat AGC cho block KE TIEP: RMS sau band-pass cua block vua doc
+     * (truoc gain) -> gain = target/rms, giam nhanh / tang cham. */
+    if (frames > 0) {
+        const float band_rms = std::sqrt(sum_sq / static_cast<float>(frames));
+        if (band_rms > kAgcFloorRaw) {
+            float desired = kAgcTargetRms / band_rms;
+            desired = std::clamp(desired, agc_min, agc_max);
+            if (desired < agc_target_) {
+                agc_target_ += (desired - agc_target_) * kAgcDown;
+            } else if (ng_open_ || band_rms > kAgcFloorRaw * 2.5f) {
+                /* Chi tang khi co tin hieu that: im lang ma tang gain thi
+                 * chi keo nhieu nen len (ro rang nhat khi mic -9 dBFS). */
+                agc_target_ += (desired - agc_target_) * kAgcUp;
+            }
+        }
+    }
+    /* Rate-limit ~5 s: bao muc tin hieu + gain de chan doan tu log.
+     * avg = trung binh ca cua so (phai la muc nen khi im lang), peak = dinh,
+     * zcr = ty le doi dau (>0.25 = nhieu trang/dien, ~0.02-0.1 = giong noi),
+     * in/band = RMS truoc/sau band-pass (chenh nhieu = hum tan thap). */
     static int64_t s_clip_log_us = 0;
+    static double s_sq_win = 0.0, s_in_sq_win = 0.0;
+    static uint64_t s_n_win = 0, s_zc_win = 0;
+    static float s_peak_win = 0.0f;
+    s_sq_win += sum_sq;
+    s_in_sq_win += in_sq;
+    s_n_win += static_cast<uint64_t>(frames);
+    s_zc_win += static_cast<uint64_t>(zc);
+    if (raw_peak > s_peak_win) s_peak_win = raw_peak;
     const int64_t now = esp_timer_get_time();
     if (now - s_clip_log_us >= 5LL * 1000 * 1000) {
         s_clip_log_us = now;
-        if (s_mic_clipped != s_mic_clipped_reported) {
-            ESP_LOGW(TAG, "Mic clip: %lu sample cham +-32767/5s (gain %.1f dB)",
-                     (unsigned long)(s_mic_clipped - s_mic_clipped_reported),
-                     (double)input_gain_);
-            s_mic_clipped_reported = s_mic_clipped;
+        const unsigned long clipped =
+            static_cast<unsigned long>(s_mic_clipped - s_mic_clipped_reported);
+        s_mic_clipped_reported = s_mic_clipped;
+        const float gain_db = 20.0f * std::log10f(
+            agc_target_ > 0.0f ? agc_target_ : 1.0f);
+        const float n = (s_n_win > 0) ? static_cast<float>(s_n_win) : 1.0f;
+        const float band_rms = static_cast<float>(std::sqrt(s_sq_win / n));
+        const float in_rms = static_cast<float>(std::sqrt(s_in_sq_win / n));
+        const float zcr = static_cast<float>(s_zc_win) / n;
+        const float crest = (band_rms > 1.0f) ? s_peak_win / band_rms : 0.0f;
+        const float gate = ng_open_ ? 1.0f : kNgFloor;
+        if (clipped > 0) {
+            ESP_LOGW(TAG,
+                     "Mic clip: %lu/5s | gain %.1f dB in rms %.0f band rms "
+                     "%.0f peak %.0f zcr %.2f crest %.1f",
+                     clipped, (double)gain_db, (double)in_rms,
+                     (double)band_rms, (double)s_peak_win, (double)zcr,
+                     (double)crest);
+        } else {
+            ESP_LOGI(TAG,
+                     "Mic level: gain %.1f dB (base %.1f) in rms %.0f band "
+                     "rms %.0f peak %.0f zcr %.2f crest %.1f gate %.2f "
+                     "floor %.0f",
+                     (double)gain_db, (double)input_gain_, (double)in_rms,
+                     (double)band_rms, (double)s_peak_win, (double)zcr,
+                     (double)crest, (double)gate, (double)ng_floor_);
         }
+        s_peak_win = 0.0f;
+        s_sq_win = 0.0;
+        s_in_sq_win = 0.0;
+        s_n_win = 0;
+        s_zc_win = 0;
     }
     return frames;
 }

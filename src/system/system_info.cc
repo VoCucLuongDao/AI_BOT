@@ -146,9 +146,17 @@ void SystemInfo::PrintTaskList() {
 }
 
 void SystemInfo::PrintHeapStats() {
-    int free_sram = heap_caps_get_free_size(MALLOC_CAP_INTERNAL);
-    int min_free_sram = heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL);
-    ESP_LOGI(TAG, "free sram: %u minimal sram: %u", free_sram, min_free_sram);
+    const unsigned free_sram = heap_caps_get_free_size(MALLOC_CAP_INTERNAL);
+    const unsigned min_free_sram = heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL);
+    /* largest = khoi contiguous lon nhat con lai trong internal RAM; day moi
+     * la con so quyet dinh (TLS handshake, lwIP pbuf, stack task can block
+     * lien tuc). Chi bao free ma bo qua largest tung lam kho hieu loi
+     * "Send failed: errno=12" du free van con ~80 KB. */
+    const unsigned largest_sram = heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL);
+    const unsigned psram_free = heap_caps_get_free_size(MALLOC_CAP_SPIRAM);
+    const unsigned psram_largest = heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM);
+    ESP_LOGI(TAG, "free sram: %u largest: %u minimal sram: %u | psram free: %u largest: %u",
+             free_sram, largest_sram, min_free_sram, psram_free, psram_largest);
     /* Debug: phat hien som cho heap bi ghi de (in dia chi block corrupt). */
     heap_caps_check_integrity_all(true);
 }
