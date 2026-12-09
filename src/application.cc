@@ -736,6 +736,18 @@ void Application::StartAiServer() {
                 ESP_LOGW(TAG, "Invalid custom message format: missing payload");
             }
 #endif
+        } else if (strcmp(type->valuestring, "error") == 0) {
+            /* Server tu choi phien (vd. xac thuc wake word that bai) roi gui
+             * goodbye ngay sau do. Truoc day nhanh nay roi vao "Unknown
+             * message type" -> mat luon ly do. In nguyen JSON de biet
+             * chinh xac server bao gi. */
+            char* raw = cJSON_PrintUnformatted(root);
+            ESP_LOGE(TAG, "Server error: %s", raw != nullptr ? raw : "(null)");
+            if (raw != nullptr) {
+                const std::string text(raw);
+                cJSON_free(raw);
+                web_console::Notify("Server error: " + text);
+            }
         } else {
             ESP_LOGW(TAG, "Unknown message type: %s", type->valuestring);
         }
@@ -858,6 +870,17 @@ void Application::OnWakeWordDetected() {
             }
         }
         // Set the chat state to wake word detected
+        if (!protocol_->IsAudioChannelOpened()) {
+            /* Server da gui error/goodbye ngay sau hello (thuong roi vao luc
+             * task encode wake word chay ~400 ms lam main task block). Khong
+             * co guard nay thi ta gui 66 goi audio + detect vao mot phien da
+             * dong roi ve idle ngay -> trong nhu "Sofia khong thuc". */
+            ESP_LOGE(TAG, "Phien audio da bi dong truoc khi gui wake word (%s) - "
+                          "xem dong 'Server error:' phia tren de biet ly do",
+                     wake_word.c_str());
+            SetDeviceState(kDeviceStateIdle);
+            return;
+        }
         protocol_->SendWakeWordDetected(wake_word);
         SetListeningMode(SelectListeningMode());
 #else

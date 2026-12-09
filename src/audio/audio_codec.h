@@ -11,16 +11,8 @@
 
 #include "board.h"
 
-/* Vong DMA I2S = DESC_NUM x FRAME_NUM frame. 6 x 255 = 1530 frame ~= 63,7 ms
- * @24 kHz: nho hon yeu cau doc lon nhat (mic test 1440 frame = 60 ms; AFE feed
- * 1024 frame @16 kHz doi 1536 frame vao ~= 64 ms) -> reader chi can tre vai ms
- * la DMA ghi de len du lieu chua doc, mat mau (da do: 41 goi Opus/10s thay vi
- * 50). 6 x 510 = 3060 frame ~= 127 ms: du headroom gap doi.
- * TRAN CUNG: 1 descriptor toi da 4092 B, frame 32-bit x 2 slot = 8 B ->
- * FRAME_NUM <= 511. Dat 512 thi driver tu ha xuong 511 va in warning
- * "dma frame num is out of dma buffer size" (i2s_common.c). */
 #define AUDIO_CODEC_DMA_DESC_NUM 6
-#define AUDIO_CODEC_DMA_FRAME_NUM 510
+#define AUDIO_CODEC_DMA_FRAME_NUM 255
 
 /* Kien truc audio chon dong: board dung SelectableAudioCodec, nguoi dung doi
  * input_type/output_type bang lenh UART -> codec tu cau hinh I2S/WROOM/NVS.
