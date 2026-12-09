@@ -431,17 +431,9 @@ void Application::Start() {
         Settings mic_settings("mic", false);
         Settings legacy_settings("media", false);
         mic_enabled_ = mic_settings.GetBool(
-            "enabled", legacy_settings.GetBool("enabled", true));  // mac dinh BAT mic de wake word hoat dong
+            "enabled", legacy_settings.GetBool("enabled", false));
     }
-    ESP_LOGI(TAG, "Microphone: %s (khoa NVS mic.enabled, mac dinh khi chua co = BAT)",
-             mic_enabled_ ? "enabled" : "disabled");
-    if (!mic_enabled_) {
-        /* Wake word phu thuoc hoan toan vao mic: neu NVS da luu false tu lan
-         * bam "Mic OFF" truoc do thi moi thu lien quan mic deu im lang va
-         * trong nhu firmware loi. Noi thang duong sua. */
-        ESP_LOGW(TAG, "Mic dang TAT trong NVS: wake word/mic test se KHONG chay. "
-                      "Bat Mic tren web UI (http://192.168.4.1) de dung lai.");
-    }
+    ESP_LOGI(TAG, "Microphone: %s", mic_enabled_ ? "enabled" : "disabled");
 
     /* Setup the audio service */
     auto codec = board.GetAudioCodec();
@@ -1053,6 +1045,16 @@ void Application::SetDeviceState(DeviceState state) {
          * (da gap: AI tra loi "da mo VOV1" nhung loa im). */
         audio_service_.ResetDecoder();
         ResumeMusicAfterVoice();
+        /* Reset output sample rate ve gia tri goc de tranh loi resampler
+         * khi phat nhac/radio o sample rate khac (vd 48000 Hz). */
+        auto codec = Board::GetInstance().GetAudioCodec();
+        if (codec && codec->original_output_sample_rate() > 0 &&
+            codec->output_sample_rate() != codec->original_output_sample_rate()) {
+            ESP_LOGI(TAG, "Reset output sample rate: %d -> %d",
+                     codec->output_sample_rate(),
+                     codec->original_output_sample_rate());
+            codec->SetOutputSampleRate(codec->original_output_sample_rate());
+        }
     }
     switch (state) {
         case kDeviceStateUnknown:
@@ -1351,8 +1353,12 @@ void Application::AddAudioData(AudioStreamPacket&& packet) {
             
             // Check if sample rate matches, if not, perform simple resampling
             if (packet.sample_rate != codec->output_sample_rate()) {
-                // ESP_LOGI(TAG, "Resampling music audio from %d to %d Hz", 
-                //         packet.sample_rate, codec->output_sample_rate());
+                // Thu set output sample rate theo packet.sample_rate truoc khi resample
+                // de tranh distortion khi resample qua nhieu
+                if (packet.sample_rate > 0 && packet.sample_rate <= 192000 &&
+                    codec->SetOutputSampleRate(packet.sample_rate)) {
+                    ESP_LOGI(TAG, "Set output sample rate to packet rate: %d Hz", packet.sample_rate);
+                }
                 
                 // Validate sample rate parameters
                 if (packet.sample_rate <= 0 || codec->output_sample_rate() <= 0) {

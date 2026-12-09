@@ -73,6 +73,7 @@ SelectableAudioCodec::SelectableAudioCodec(int input_sample_rate,
     duplex_ = true;
     input_sample_rate_ = input_sample_rate;
     output_sample_rate_ = output_sample_rate;
+    original_output_sample_rate_ = output_sample_rate;  // Luu gia tri goc de reset sau khi phat nhac
     pins_ = pins;
     /* INMP441 nho, lai bi band-pass + noise gate nen tieng noi xa rat yeu.
      * 15 dB (~x5.6) de bat duoc giong o xa hon; noise gate ben duoi duoc

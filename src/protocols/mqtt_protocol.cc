@@ -171,23 +171,43 @@ bool MqttProtocol::SendAudio(std::unique_ptr<AudioStreamPacket> packet) {
      * internal RAM, dung luc heap dang cang (TLS/lwIP) thi Send loi
      * errno=12. resize xuong khong realloc nen sau goi lon dau tien khong
      * con cap phat nua. */
+    constexpr size_t kAudioHeaderSize = 16;
     const size_t nonce_len = aes_nonce_.size();
     const size_t payload_len = packet->payload.size();
-    const size_t need = nonce_len + payload_len;
-    if (tx_buf_.capacity() < need) {
-        tx_buf_.reserve(need);
+    if (nonce_len != kAudioHeaderSize || payload_len > UINT16_MAX) {
+        ESP_LOGE(TAG, "Invalid AES nonce (%u B) or payload length (%u B)",
+                 (unsigned)nonce_len, (unsigned)payload_len);
+        return false;
     }
-    tx_buf_.resize(need);
-    uint8_t* nonce = reinterpret_cast<uint8_t*>(&tx_buf_[0]);
-    memcpy(nonce, aes_nonce_.data(), nonce_len);
-    *(uint16_t*)(nonce + 2) = htons(payload_len);
-    *(uint32_t*)(nonce + 8) = htonl(packet->timestamp);
-    *(uint32_t*)(nonce + 12) = htonl(++local_sequence_);
+
+    /* Counter block phai la BAN SAO rieng: mbedtls_aes_crypt_ctr ghi de
+     * counter (cong dan tung block 16 B) trong khi ma hoa. Truoc day counter
+     * chinh la header trong tx_buf_ -> header gui di bi cong them so block,
+     * nen server dung header sai lam IV => giai ma ra rac, Opus loi, server
+     * gui {"type":"error"} + goodbye ngay sau hello (chi voi audio GUI LEN:
+     * wake word + giong noi). Duong nhan (OnMessage) dung header nhan duoc
+     * lam nonce va khong gui lai nen khong bi anh huong. */
+    uint8_t counter[kAudioHeaderSize];
+    memcpy(counter, aes_nonce_.data(), kAudioHeaderSize);
+    const uint16_t payload_len_be = htons((uint16_t)payload_len);
+    memcpy(counter + 2, &payload_len_be, sizeof(payload_len_be));
+    const uint32_t timestamp_be = htonl(packet->timestamp);
+    memcpy(counter + 8, &timestamp_be, sizeof(timestamp_be));
+    const uint32_t sequence_be = htonl(++local_sequence_);
+    memcpy(counter + 12, &sequence_be, sizeof(sequence_be));
+
+    if (tx_buf_.capacity() < kAudioHeaderSize + payload_len) {
+        tx_buf_.reserve(kAudioHeaderSize + payload_len);
+    }
+    tx_buf_.resize(kAudioHeaderSize + payload_len);
+    uint8_t* out = reinterpret_cast<uint8_t*>(&tx_buf_[0]);
+    /* Header gui di = counter block truoc khi ma hoa (KHONG bi ghi de). */
+    memcpy(out, counter, kAudioHeaderSize);
 
     size_t nc_off = 0;
     uint8_t stream_block[16] = {0};
-    if (mbedtls_aes_crypt_ctr(&aes_ctx_, payload_len, &nc_off, nonce, stream_block,
-        (uint8_t*)packet->payload.data(), nonce + nonce_len) != 0) {
+    if (mbedtls_aes_crypt_ctr(&aes_ctx_, payload_len, &nc_off, counter, stream_block,
+        (uint8_t*)packet->payload.data(), out + kAudioHeaderSize) != 0) {
         ESP_LOGE(TAG, "Failed to encrypt audio data");
         return false;
     }

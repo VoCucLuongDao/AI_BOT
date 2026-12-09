@@ -349,6 +349,7 @@ sequenceDiagram
 | Wake word không ăn khi đang nói | chỉ AFE wake word được bật trong `Speaking` | `SetDeviceState` |
 | Nói "Sofia" không thức | xem log `AFE in`/`AFE fetch` (mục 3): mức mic, size khung, ngưỡng | `afe_wake_word.cc` |
 | Wake word chỉ thức **1 lần** rồi thôi | mic mất mẫu do `i2s_channel_read` đọc theo dung lượng scratch (mục 5.1) → `AFE in` chỉ ~84 frames/5s thay vì ~155 | `selectable_audio_codec.cc` `Read()` |
+| `AFE wake state=1` + `Wake word detected: Sophia` nhưng 50-100 ms sau có `Server error: {"type":"error","message":"Error occurred while processing message"}` rồi `goodbye` → về `idle` | header 16 B của gói UDP gửi lên bị hỏng: `mbedtls_aes_crypt_ctr` dùng chính buffer header làm counter block nên nó **cộng dồn** vào header trong lúc mã hoá → server lấy header đó làm IV ⇒ giải mã ra rác, Opus/ASR lỗi. Counter phải là **bản sao riêng** (`uint8_t counter[16]`), header gửi đi phải `memcpy` trước khi mã hoá | `mqtt_protocol.cc` `SendAudio()` |
 | Mic "câm" sau khi đổi trạng thái | `EnableVoiceProcessing`/`EnableWakeWordDetection` sai cặp | `audio_service.cc:520-560` |
 | Trễ ~2 s | send queue đã đầy 40 packet (mất/buffer) | `MAX_SEND_PACKETS_IN_QUEUE` |
 

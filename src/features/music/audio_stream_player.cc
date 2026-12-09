@@ -1063,6 +1063,7 @@ void AudioStreamPlayer::ResetSampleRate()
         ESP_LOGI(TAG, "Reset sample rate: %d -> %d",
                  audio_codec_->output_sample_rate(),
                  audio_codec_->original_output_sample_rate());
-        audio_codec_->SetOutputSampleRate(-1);
+        /* SetOutputSampleRate tu choi gia tri <= 0, nen reset ve gia tri goc */
+        audio_codec_->SetOutputSampleRate(audio_codec_->original_output_sample_rate());
     }
 }

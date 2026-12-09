@@ -37,11 +37,11 @@ constexpr int64_t kReplyTimeoutUs = 8 * 1000 * 1000;
 /* lenh connect (quet + 4 lan page) co the chiem ~55 s tren WROOM; giu co
  * "busy" lau hon the de S3 khong retry lenh lap trong luc WROOM dang lam. */
 constexpr int64_t kRemoteBusyTimeoutUs = 120 * 1000 * 1000;
-/* WROOM gui heartbeat moi 2 s. Khi A2DP dang stream, coex co the nghen
- * chieu TX cua Wi-Fi vai giay (da thay 15 s khong goi nao den S3 -> S3 tu
- * dong session va mat trang thai A2DP). 45 s chi de don session chet that:
- * WROOM reconnect lai thi accept() tu dong thay socket cu. */
-constexpr int64_t kHeartbeatTimeoutUs = 45 * 1000 * 1000;
+/* Khong tu dong disconnect khi heartbeat tre: luc A2DP stream + phat nhac,
+ * coex co the nghen chieu TX Wi-Fi hang chuc giay -> S3 tu dong dong session,
+ * WROOM reconnect va mat trang thai A2DP ("a2dp: da ngat ket noi"). Session
+ * chet that van duoc don: TCP recv() tra 0/loi khi WROOM tat that, va accept()
+ * CloseClientSocket() socket cu khi WROOM reconnect. Chi con busy-timeout. */
 
 QueueHandle_t g_tx_queue;
 QueueHandle_t g_rx_queue;
@@ -462,7 +462,6 @@ void BtLinkServerTask(void*) {
             g_udp_seq.store(0, std::memory_order_relaxed);
         }
         g_heard_wroom = false;
-        int64_t last_packet_us = esp_timer_get_time();
         ESP_LOGI(TAG, "WROOM TCP connected (stack HWM=%u byte)",
                  static_cast<unsigned>(uxTaskGetStackHighWaterMark(nullptr)));
 
@@ -475,11 +474,8 @@ void BtLinkServerTask(void*) {
             const bool remote_busy = g_wroom_busy && busy_since_us > 0;
             const bool busy_timeout =
                 remote_busy && now - busy_since_us > kRemoteBusyTimeoutUs;
-            const bool heartbeat_timeout =
-                !remote_busy && now - last_packet_us > kHeartbeatTimeoutUs;
-            if (busy_timeout || heartbeat_timeout) {
-                ESP_LOGW(TAG, "WROOM %s timeout; closing stale TCP session",
-                         busy_timeout ? "command-busy" : "heartbeat");
+            if (busy_timeout) {
+                ESP_LOGW(TAG, "WROOM command-busy timeout; closing stale TCP session");
                 break;
             }
             int ret = recv(client, reinterpret_cast<uint8_t*>(&pkt) + received,
@@ -502,7 +498,6 @@ void BtLinkServerTask(void*) {
                 uint8_t* raw = reinterpret_cast<uint8_t*>(&pkt);
                 if (raw[0] == BT_LINK_MAGIC && raw[1] == BT_LINK_VERSION) {
                     HandleStatus(pkt);
-                    last_packet_us = esp_timer_get_time();
                     received = 0;
                 } else {
                     /* Desync framing: peer partial-send record -> moi
