@@ -721,6 +721,11 @@ int SelectableAudioCodec::Read(int16_t* dest, int samples) {
         biquad(mic_lp_,  false, 4000.0f, 0.54119610f);
         biquad(mic_lp2_, false, 4000.0f, 1.30656296f);
     }
+    /* Chan doan muc tin hieu (chi doc, khong doi xu ly): in/out rms + peak
+     * de biet mic co tin hieu that khong va gain/gate co lam mat tieng khong.
+     * In 5 s/lan cung nhip voi bo dem clip. */
+    float diag_in_sq = 0.0f, diag_out_sq = 0.0f;
+    float diag_in_peak = 0.0f, diag_out_peak = 0.0f;
     for (int i = 0; i < frames; ++i) {
         /* Kenh da chon o tren (mic that, khong phai slot floating).
          * Scale: raw 32-bit >>8 = sample 24-bit (+-8.4 trieu) -> phai >>8
@@ -728,6 +733,11 @@ int SelectableAudioCodec::Read(int16_t* dest, int samples) {
         const int32_t pick24 = (chan == 0 ? buffer[i * 2]
                                         : buffer[i * 2 + 1]) >> 8;
         const float x = static_cast<float>(pick24 >> 8);
+        {
+            const float ax = std::fabs(x);
+            if (ax > diag_in_peak) diag_in_peak = ax;
+            diag_in_sq += x * x;
+        }
         /* HP -> LP (Direct Form 1). */
         const float hp = mic_hp_.b0 * x + mic_hp_.b1 * mic_hp_.x1 +
                          mic_hp_.b2 * mic_hp_.x2 - mic_hp_.a1 * mic_hp_.y1 -
@@ -773,6 +783,11 @@ int SelectableAudioCodec::Read(int16_t* dest, int samples) {
             if (v < -32768.0f) v = -32768.0f;
         }
         const int16_t out = static_cast<int16_t>(v);
+        {
+            const float ao = std::fabs(v);
+            if (ao > diag_out_peak) diag_out_peak = ao;
+            diag_out_sq += v * v;
+        }
         /* Dem sample cham rail: gain qua nong hoac tin hieu qua manh ->
          * clip truoc khi toi Opus encoder = meo ngay tu nguon. */
         if (out == 32767 || out == -32768) {
@@ -781,17 +796,27 @@ int SelectableAudioCodec::Read(int16_t* dest, int samples) {
         dest[i] = out;
     }
     StoreMicWaveform(dest, static_cast<size_t>(frames));
-    /* Rate-limit ~5 s: bao so sample clip tich luy (0 = khong clip). */
+    /* Rate-limit ~5 s: in muc tin hieu de chot gain/gate bang so do that.
+     * Doc: in rms ~0 + in peak < 20 = mic khong co tin hieu (dau day/chan
+     * L-R); in rms 15..80 = mic rat nho (can tang gain hoac ha nguong);
+     * out rms 0 trong khi in rms lon = noise gate dang dong (kNgOpen). */
     static int64_t s_clip_log_us = 0;
     const int64_t now = esp_timer_get_time();
     if (now - s_clip_log_us >= 5LL * 1000 * 1000) {
         s_clip_log_us = now;
-        if (s_mic_clipped != s_mic_clipped_reported) {
-            ESP_LOGW(TAG, "Mic clip: %lu sample cham +-32767/5s (gain %.1f dB)",
-                     (unsigned long)(s_mic_clipped - s_mic_clipped_reported),
-                     (double)input_gain_);
-            s_mic_clipped_reported = s_mic_clipped;
-        }
+        const float inv = frames > 0 ? 1.0f / static_cast<float>(frames) : 0.0f;
+        ESP_LOGI(TAG,
+                 "Mic level: gain %.1f dB, in rms %.0f peak %.0f | "
+                 "out rms %.0f peak %.0f | gate %s %.2f | clip %lu/5s",
+                 static_cast<double>(input_gain_),
+                 static_cast<double>(std::sqrt(diag_in_sq * inv)),
+                 static_cast<double>(diag_in_peak),
+                 static_cast<double>(std::sqrt(diag_out_sq * inv)),
+                 static_cast<double>(diag_out_peak),
+                 ng_open_ ? "mo" : "dong",
+                 static_cast<double>(ng_gain_),
+                 (unsigned long)(s_mic_clipped - s_mic_clipped_reported));
+        s_mic_clipped_reported = s_mic_clipped;
     }
     return frames;
 }

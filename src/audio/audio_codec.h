@@ -11,8 +11,14 @@
 
 #include "board.h"
 
+/* Vong DMA I2S = DESC_NUM x FRAME_NUM frame. 6 x 255 = 1530 frame ~= 63,7 ms
+ * @24 kHz: nho hon yeu cau doc lon nhat (mic test 1440 frame = 60 ms; AFE feed
+ * 1024 frame @16 kHz doi 1536 frame vao ~= 64 ms) -> reader chi can tre vai ms
+ * la DMA ghi de len du lieu chua doc, mat ~18% mau (da do: 41 goi Opus/10s
+ * thay vi 50). 6 x 512 = 3072 frame ~= 128 ms: du headroom gap doi, chi ton
+ * them 6 KB DMA noi bo. */
 #define AUDIO_CODEC_DMA_DESC_NUM 6
-#define AUDIO_CODEC_DMA_FRAME_NUM 255
+#define AUDIO_CODEC_DMA_FRAME_NUM 512
 
 /* Kien truc audio chon dong: board dung SelectableAudioCodec, nguoi dung doi
  * input_type/output_type bang lenh UART -> codec tu cau hinh I2S/WROOM/NVS.

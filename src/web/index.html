@@ -937,8 +937,10 @@ function renderBleSaved(bleState) {
 /* Ket noi A2DP toi thiet bi `name`.
  * Backend chi gui lenh "connect" sang WROOM roi tra ok NGAY, nen khong duoc
  * reset nut theo phan hoi HTTP: phai cho den khi /api/state bao A2DP da ket
- * noi, hoac WROOM bao that bai (ble.pending=false), hoac het thoi gian. */
-const BLE_CONNECT_TIMEOUT_MS = 40000;
+ * noi, hoac WROOM bao that bai (ble.pending=false), hoac het thoi gian.
+ * 75 s = WROOM 4 lan page (10+10+10+20 s) + 3 s nghi + thoi gian AVDTP;
+ * truoc day 40 s lam UI bao that bai dung luc lan page thu 4 vua ket noi. */
+const BLE_CONNECT_TIMEOUT_MS = 75000;
 
 async function bleconnect(name, arg) {
   if (!name || bleConnectPendingName || wroomDisconnectPending) return;

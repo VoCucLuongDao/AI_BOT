@@ -43,16 +43,19 @@ esp_err_t Start(const std::string& hostname) {
     // Advertise HTTP service tren port 80
     err = mdns_service_add(NULL, "_http", "_tcp", 80, NULL, 0);
     if (err != ESP_OK) {
-        ESP_LOGE(TAG, "mdns_service_add failed: %s", esp_err_to_name(err));
-        return err;
+        /* Hostname van chay du service loi: khong duoc coi la Start that bai
+         * (truoc day return err lam g_started=false va log WARN "mDNS start
+         * failed" du ai_bot.local van phan giai duoc). */
+        ESP_LOGW(TAG, "mdns_service_add failed: %s", esp_err_to_name(err));
+    } else {
+        // Advertise TXT record voi thong tin
+        mdns_service_txt_item_set("_http", "_tcp", "path", "/");
+        mdns_service_txt_item_set("_http", "_tcp", "description",
+                                  "AI_BOT Web Console");
     }
 
-    // Advertise TXT record voi thong tin (sử dụng API riêng lẻ)
-    mdns_service_txt_item_set("_http", "_tcp", "path", "/");
-    mdns_service_txt_item_set("_http", "_tcp", "description", "AI_BOT Web Console");
-
     g_started = true;
-    ESP_LOGI(TAG, "mDNS started: http://%s.local", hostname.c_str());
+    ESP_LOGI(TAG, "mDNS started: http://%s.local (AP AI_BOT 192.168.4.1)", hostname.c_str());
     return ESP_OK;
 }
 

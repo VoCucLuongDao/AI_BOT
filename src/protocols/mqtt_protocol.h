@@ -46,6 +46,10 @@ private:
     int udp_port_;
     uint32_t local_sequence_;
     uint32_t remote_sequence_;
+    /* Buffer tai su dung cho SendAudio (nonce + ciphertext): truoc day moi
+     * goi audio (~50/s) cap roi free 2 std::string -> churn heap, manh hoa
+     * internal RAM (nguyen nhan "Send failed: errno=12"). */
+    std::string tx_buf_;
     esp_timer_handle_t reconnect_timer_;
 
     bool StartMqttClient(bool report_error=false);

@@ -37,7 +37,11 @@ constexpr int      kOutChannels  = 1;
 constexpr int      kOpusFrameSamples = 480;    /* 20 ms @ 24 kHz / kenh */
 constexpr size_t   kOpusFramePcmBytes =
     kOpusFrameSamples * kOutChannels * sizeof(int16_t);   /* 960 B mono */
-constexpr int      kOpusBitrate  = 24000;      /* bps mono: du cho giong noi */
+constexpr int      kOpusBitrate  = 32000;      /* bps mono: 24 kbps (ban cu) du
+                                                  cho giong noi nhung hiss/tap
+                                                  am bi Opus nen thanh "suoi
+                                                  nuoc"; 32 kbps sach hon, van
+                                                  chi ~80 B/goi 20 ms */
 constexpr size_t   kOpusOutBytes = 512;        /* 1 frame Opus toi da */
 constexpr size_t   kFifoBytes    = 32 * 1024;  /* ~0.7 s PCM 24k mono (PSRAM) — giam lap day internal RAM neu PSRAM bi pha mui */
 /* FIFO rieng cho nguon nhac/radio (PushPcm): chi can hap thu jitter, KHONG
@@ -211,12 +215,32 @@ volatile bool      s_pcm_source;      /* true = task dang phuc vu s_pcm_fifo */
 volatile bool      s_pcm_restart;     /* phai gui lai OPUS_START */
 volatile bool      s_pcm_launching;   /* dang tao task, tranh launch trung */
 volatile bool      s_voice_active;    /* voice AI dang forward Opus */
+volatile int64_t   s_voice_last_us;   /* lan cuoi con thay goi voice */
 volatile int64_t   s_pcm_last_push_us;
 int64_t            s_pcm_launch_block_us;
 OpusResampler      s_pcm_resampler;
 int                s_pcm_resampler_rate;
 int16_t*           s_pcm_rs_buf;
 size_t             s_pcm_rs_cap;      /* samples */
+
+/* Voice AI giu doc quyen PCM (mic test / nhac / radio) trong luc TTS.
+ * Quyen do chi duoc nha khi SelectableAudioCodec::EndCompressedStream()
+ * duoc goi (ResetDecoder / tat mic test). Nhung khi server khong gui lenh
+ * stop, hoac OPUS_END bi rot, co nay ket true VINH VIEN -> moi PCM bi vut:
+ * radio/mic test "khong phat" sau mot luot hoi dap (dung trieu chung da gap).
+ * TTS that su gui 20-60 ms/goi, nen im > 2 s la da ket thuc. */
+constexpr int64_t  kVoiceStaleUs = 2LL * 1000 * 1000;
+static bool VoiceStreamBlocking() {
+    if (!s_voice_active) {
+        return false;
+    }
+    if (esp_timer_get_time() - s_voice_last_us > kVoiceStaleUs) {
+        s_voice_active = false;   /* tu nha quyen: TTS da xong */
+        s_pcm_restart  = true;    /* lan bom PCM toi phai OPUS_START lai */
+        return false;
+    }
+    return true;
+}
 
 constexpr int kMicChunkSamples = 960;   /* 40 ms @ 24 kHz mono */
 constexpr size_t kMicChunkBytes =
@@ -721,7 +745,7 @@ void RunPcmStream() {
             continue;
         }
         /* Voice AI dang chiem stream: im hoan toan, nhuong decoder WROOM. */
-        if (s_voice_active) {
+        if (VoiceStreamBlocking()) {
             vTaskDelay(pdMS_TO_TICKS(10));
             next_wake = xTaskGetTickCount();
             continue;
@@ -923,7 +947,7 @@ bool S3PcmStreamer::PushPcm(const int16_t* data, int samples,
         return false;
     }
     /* Voice AI dang forward Opus truc tiep: khong tron PCM vao. */
-    if (s_voice_active) {
+    if (VoiceStreamBlocking()) {
         return false;
     }
     if (s_pcm_mutex == nullptr) {
@@ -993,7 +1017,7 @@ bool S3PcmStreamer::PushPcm(const int16_t* data, int samples,
         if (xSemaphoreTake(s_pcm_mutex, pdMS_TO_TICKS(100)) != pdTRUE) {
             return false;
         }
-        if (s_voice_active) {
+        if (VoiceStreamBlocking()) {
             xSemaphoreGive(s_pcm_mutex);
             return false;
         }
@@ -1043,6 +1067,11 @@ void S3PcmStreamer::FlushPcm() {
 }
 
 void S3PcmStreamer::SetVoiceActive(bool active) {
+    if (active) {
+        /* Moi goi voice deu goi ham nay -> day la "heartbeat" cua quyen
+         * doc quyen PCM (xem VoiceStreamBlocking). */
+        s_voice_last_us = esp_timer_get_time();
+    }
     s_voice_active = active;
 }
 

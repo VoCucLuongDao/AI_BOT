@@ -149,6 +149,14 @@ void AfeWakeWord::Feed(const std::vector<int16_t>& data) {
     if (afe_data_ == nullptr) {
         return;
     }
+    /* Gate: chi feed khi detection THUC SU dang chay. Sau khi detect,
+     * AudioDetectionTask goi Stop() (xoa co) nhung AudioInputTask van goi
+     * Feed() (co AS_EVENT_WAKE_WORD_RUNNING cua no duoc xoa tre hon ~1 vong
+     * lap) -> vai feed 32 ms bi day vao AFE da reset_buffer -> buffer lech
+     * khung, feed/fetch mat nhip (wake word "thin tho" khong an). */
+    if ((xEventGroupGetBits(event_group_) & DETECTION_RUNNING_EVENT) == 0) {
+        return;
+    }
 
     /* Chan doan 1: so sample moi lan feed PHAI bang get_feed_chunksize().
      * ReadAudioData() resample 24 kHz -> 16 kHz nen neu resampler tra ve
@@ -190,9 +198,13 @@ void AfeWakeWord::Feed(const std::vector<int16_t>& data) {
         if (s_log_us == 0) s_log_us = now;
         if (now - s_log_us >= WAKE_WORD_DIAG_INTERVAL_US) {
             const double rms = s_samples ? std::sqrt(s_sum_sq / (double)s_samples) : 0.0;
-            ESP_LOGI(TAG, "AFE in: %lu frames/%llus size=%u rms=%.0f peak=%ld",
-                     (unsigned long)s_calls,
-                     (unsigned long long)((now - s_log_us) / 1000),
+            const double secs = (double)(now - s_log_us) / 1000000.0;
+            /* feeds/s la chi so quyet dinh: 24 kHz mono I2S phai cho
+             * ~31 feed/s (512 mau @16 kHz). Tut ~24 = mat mau (DMA I2S ghi
+             * de / Read block sai do dai) -> wakenet gan nhu khong khop. */
+            ESP_LOGI(TAG, "AFE in: %lu frames / %.2f s (%.1f feeds/s) size=%u rms=%.0f peak=%ld",
+                     (unsigned long)s_calls, secs,
+                     secs > 0.0 ? (double)s_calls / secs : 0.0,
                      (unsigned)data.size(), rms, (long)s_peak);
             s_log_us = now;
             s_calls = 0;
