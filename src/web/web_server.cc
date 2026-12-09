@@ -26,6 +26,7 @@
 #include "bt_link.h"
 #include "board.h"
 #include "ai_bot_mdns.h"
+#include "ai_bot_dns.h"
 #include "ota_server.h"
 #include "s3_pcm_streamer.h"
 #include "ssid_manager.h"
@@ -1097,7 +1098,10 @@ esp_err_t Start() {
     config.send_wait_timeout = 15;
     config.recv_wait_timeout = 10;
     config.max_open_sockets = 7;
-    config.max_uri_handlers = 24;
+    /* 22 route web + 4 route OTA (ota_server) = 26 handler: de 24 thi 2
+     * route OTA cuoi (/assets, /assets_upload) khong dang ky duoc ->
+     * log "httpd_uri: no slots left" va OTA/assets khong dung duoc. */
+    config.max_uri_handlers = 32;
     config.lru_purge_enable = true;
 
     esp_err_t err = httpd_start(&g_server, &config);
@@ -1121,8 +1125,16 @@ esp_err_t Start() {
         // Khong critical, web van chay tren IP
     }
 
+    // DNS noi bo tren AP: DHCP cap 192.168.4.1 lam DNS server, server nho
+    // nay tra ai_bot.local -> 192.168.4.1. Nho vay ten mien van vao duoc
+    // tren may tat/chan mDNS (Windows firewall, Chrome secure DNS, Android cu).
+    err = ai_bot_dns::Start();
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "DNS noi bo khong chay: %s", esp_err_to_name(err));
+    }
+
     web_console::Notify("web server san sang: http://192.168.4.1 (AP AI_BOT) hoac http://ai_bot.local");
-    ESP_LOGI(TAG, "web UI + API on :80, OTA routes attached, mDNS: http://ai_bot.local");
+    ESP_LOGI(TAG, "web UI + API on :80, OTA routes attached, mDNS/DNS: http://ai_bot.local");
     return ESP_OK;
 }
 
@@ -1131,6 +1143,7 @@ void Stop() {
         httpd_stop(g_server);
         g_server = nullptr;
     }
+    ai_bot_dns::Stop();
     mdns_manager::Stop();
 }
 
