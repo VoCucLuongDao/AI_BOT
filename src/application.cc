@@ -433,7 +433,15 @@ void Application::Start() {
         mic_enabled_ = mic_settings.GetBool(
             "enabled", legacy_settings.GetBool("enabled", true));  // mac dinh BAT mic de wake word hoat dong
     }
-    ESP_LOGI(TAG, "Microphone: %s", mic_enabled_ ? "enabled" : "disabled");
+    ESP_LOGI(TAG, "Microphone: %s (khoa NVS mic.enabled, mac dinh khi chua co = BAT)",
+             mic_enabled_ ? "enabled" : "disabled");
+    if (!mic_enabled_) {
+        /* Wake word phu thuoc hoan toan vao mic: neu NVS da luu false tu lan
+         * bam "Mic OFF" truoc do thi moi thu lien quan mic deu im lang va
+         * trong nhu firmware loi. Noi thang duong sua. */
+        ESP_LOGW(TAG, "Mic dang TAT trong NVS: wake word/mic test se KHONG chay. "
+                      "Bat Mic tren web UI (http://192.168.4.1) de dung lai.");
+    }
 
     /* Setup the audio service */
     auto codec = board.GetAudioCodec();
@@ -478,6 +486,13 @@ void Application::Start() {
      * watchdog nam trong web_console::Init(). Chay sau StartNetwork de
      * lwip san sang, tranh crash httpd_start. */
     web_console::Init();
+    if (!mic_enabled_) {
+        /* Hien tren web console de nguoi dung thay ngay, khong phai mo log
+         * UART: mic tat la nguyen nhan so 1 cua "Sofia khong thuc". */
+        web_console::Notify("CANH BAO: Mic dang TAT (da luu trong NVS) -> "
+                            "wake word 'Sofia' va mic test khong chay. "
+                            "Bam Mic ON tren web UI.");
+    }
     if (web_server::Start() != ESP_OK) {
         ESP_LOGE(TAG, "web_server::Start failed - khong co web UI");
     }
