@@ -25,6 +25,9 @@ This project has been converted from ESP-IDF framework to PlatformIO ESP32-IDF f
   ports 8001/8003/8059), why `https://stream.vovmedia.vn/...` is dead (TLS 526),
   the HE-AAC / `aac_plus_enable` requirement, and the HLS-only channels.
   (Vietnamese)
+- `docs/SERVER_VN.md` — how to point the device at servers in Vietnam: the OTA
+  URL override (AI/ASR/LLM/TTS + news/story) and the music server override
+  (`/stream_pcm` JSON contract), both editable in the web UI. (Vietnamese)
 
 ## Build Commands
 

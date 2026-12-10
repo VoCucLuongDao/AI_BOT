@@ -1,6 +1,7 @@
 #include "s3_pcm_streamer.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -16,8 +17,6 @@
 extern "C" {
 #include "opus.h"
 }
-
-#include "opus_resampler.h"
 
 #include "audio_codec.h"
 #include "bt_link.h"
@@ -218,10 +217,168 @@ volatile bool      s_voice_active;    /* voice AI dang forward Opus */
 volatile int64_t   s_voice_last_us;   /* lan cuoi con thay goi voice */
 volatile int64_t   s_pcm_last_push_us;
 int64_t            s_pcm_launch_block_us;
-OpusResampler      s_pcm_resampler;
-int                s_pcm_resampler_rate;
-int16_t*           s_pcm_rs_buf;
-size_t             s_pcm_rs_cap;      /* samples */
+
+/* ---------- Resampler PCM tong quat (44.1/48 kHz -> 24 kHz) ----------
+ * OpusResampler (SILK) KHONG dung duoc cho duong nay:
+ *   - 48000 -> 24000: nhanh decoder chi nhan input 8/12/16 kHz
+ *   - 44100, 32000, 22050...: SILK khong ho tro o bat ky nhanh nao
+ * Truoc day PushPcm goi Configure() lai moi packet khi that bai ->
+ * "Failed to initialize resampler" ~130 lan/s va nhac/radio phat nhanh
+ * ~2x (48k bi coi la 24k).
+ * Polyphase 16 tap / 256 pha: bang he so tinh 1 lan khi doi sample rate
+ * (8 KB PSRAM), dung duoc cho moi ty le 8..48 kHz -> 24 kHz. */
+constexpr int kRsTaps   = 16;
+constexpr int kRsHalf   = kRsTaps / 2;    /* so mau lich su */
+constexpr int kRsPhases = 256;            /* pha trong 1 mau input */
+constexpr double kRsPi  = 3.14159265358979323846;
+
+struct PcmResampler {
+    int16_t* coefs;      /* [kRsPhases][kRsTaps] Q15 */
+    int16_t* hist;       /* kRsHalf mau cuoi cua block truoc */
+    int16_t* buf_in;     /* hist + data + pad */
+    int16_t* buf_out;    /* PCM sau resample */
+    size_t   in_cap;     /* samples */
+    size_t   out_cap;    /* samples */
+    int      in_rate;
+    int      out_rate;
+    uint32_t pos_q16;    /* vi tri mau ra tiep theo trong block hien tai */
+    int      fail_rate;  /* da bao loi cho rate nay (tranh spam log) */
+};
+PcmResampler s_rs = {};
+
+static bool RsBuildCoefs(PcmResampler& rs, int in_rate, int out_rate) {
+    if (rs.coefs == nullptr) {
+        rs.coefs = static_cast<int16_t*>(
+            heap_caps_malloc(static_cast<size_t>(kRsPhases) * kRsTaps *
+                                 sizeof(int16_t),
+                             MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+        if (rs.coefs == nullptr) {
+            return false;
+        }
+    }
+    const double ratio = static_cast<double>(out_rate) / in_rate;
+    /* cat o 0.5 * ty le (Nyquist cua ben thap hon), chua 2% mep */
+    const double cut = 0.5 * (ratio < 1.0 ? ratio : 1.0) * 0.98;
+    for (int p = 0; p < kRsPhases; ++p) {
+        const double frac = static_cast<double>(p) / kRsPhases;
+        double c[kRsTaps];
+        double sum = 0.0;
+        for (int m = 0; m < kRsTaps; ++m) {
+            const double i = m - kRsHalf;          /* -8..7 */
+            const double x = frac - i;
+            const double s = (std::fabs(x) < 1e-9)
+                ? 2.0 * cut
+                : std::sin(2.0 * kRsPi * cut * x) / (kRsPi * x);
+            /* cua so Blackman tren 16 tap */
+            const double w = 0.42 + 0.5 * std::cos(kRsPi * i / kRsHalf) +
+                             0.08 * std::cos(2.0 * kRsPi * i / kRsHalf);
+            c[m] = s * w;
+            sum += c[m];
+        }
+        if (std::fabs(sum) < 1e-9) {
+            return false;
+        }
+        for (int m = 0; m < kRsTaps; ++m) {
+            long v = std::lrint(c[m] / sum * 32768.0);
+            if (v > 32767) v = 32767;
+            if (v < -32768) v = -32768;
+            rs.coefs[p * kRsTaps + m] = static_cast<int16_t>(v);
+        }
+    }
+    return true;
+}
+
+static bool RsPrepare(PcmResampler& rs, int in_rate, int out_rate,
+                      size_t samples) {
+    if (rs.in_rate != in_rate || rs.out_rate != out_rate) {
+        if (!RsBuildCoefs(rs, in_rate, out_rate)) {
+            return false;
+        }
+        rs.in_rate  = in_rate;
+        rs.out_rate = out_rate;
+        rs.pos_q16  = 0;
+        if (rs.hist != nullptr) {
+            std::memset(rs.hist, 0, kRsHalf * sizeof(int16_t));
+        }
+    }
+    if (rs.hist == nullptr) {
+        rs.hist = static_cast<int16_t*>(
+            heap_caps_malloc(kRsHalf * sizeof(int16_t),
+                             MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+        if (rs.hist == nullptr) {
+            return false;
+        }
+        std::memset(rs.hist, 0, kRsHalf * sizeof(int16_t));
+    }
+    const size_t need_in = kRsHalf + samples + kRsTaps + 1;
+    if (need_in > rs.in_cap) {
+        int16_t* p = static_cast<int16_t*>(
+            heap_caps_malloc(need_in * sizeof(int16_t),
+                             MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+        if (p == nullptr) {
+            return false;
+        }
+        heap_caps_free(rs.buf_in);
+        rs.buf_in = p;
+        rs.in_cap = need_in;
+    }
+    const size_t need_out =
+        samples * static_cast<size_t>(out_rate) / static_cast<size_t>(in_rate) + 8;
+    if (need_out > rs.out_cap) {
+        int16_t* p = static_cast<int16_t*>(
+            heap_caps_malloc(need_out * sizeof(int16_t),
+                             MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+        if (p == nullptr) {
+            return false;
+        }
+        heap_caps_free(rs.buf_out);
+        rs.buf_out = p;
+        rs.out_cap = need_out;
+    }
+    return true;
+}
+
+/* Tra ve so mau da tao trong rs.buf_out (0 = khong tao duoc). */
+static int RsProcess(PcmResampler& rs, const int16_t* data, int samples) {
+    const uint64_t step_q16 =
+        (static_cast<uint64_t>(rs.in_rate) << 16) / rs.out_rate;
+    std::memcpy(rs.buf_in, rs.hist, kRsHalf * sizeof(int16_t));
+    std::memcpy(rs.buf_in + kRsHalf, data, samples * sizeof(int16_t));
+    std::memset(rs.buf_in + kRsHalf + samples, 0,
+                (kRsTaps + 1) * sizeof(int16_t));
+
+    const uint64_t limit = static_cast<uint64_t>(samples) << 16;
+    uint64_t pos = rs.pos_q16;
+    int produced = 0;
+    int16_t* out = rs.buf_out;
+    while (pos < limit) {
+        const int j  = static_cast<int>(pos >> 16);
+        const int ph = static_cast<int>((pos >> 8) & (kRsPhases - 1));
+        const int16_t* c = rs.coefs + ph * kRsTaps;
+        const int16_t* x = rs.buf_in + j;   /* x[m] = buf_in[j + m] */
+        int32_t acc = 0;
+        for (int m = 0; m < kRsTaps; ++m) {
+            acc += static_cast<int32_t>(c[m]) * x[m];
+        }
+        int32_t v = acc >> 15;
+        if (v > 32767) v = 32767;
+        if (v < -32768) v = -32768;
+        out[produced++] = static_cast<int16_t>(v);
+        pos += step_q16;
+    }
+    rs.pos_q16 = static_cast<uint32_t>(pos - limit);
+
+    if (samples >= kRsHalf) {
+        std::memcpy(rs.hist, data + samples - kRsHalf,
+                    kRsHalf * sizeof(int16_t));
+    } else {
+        std::memmove(rs.hist, rs.hist + samples,
+                     (kRsHalf - samples) * sizeof(int16_t));
+        std::memcpy(rs.hist + kRsHalf - samples, data,
+                    samples * sizeof(int16_t));
+    }
+    return produced;
+}
 
 /* Voice AI giu doc quyen PCM (mic test / nhac / radio) trong luc TTS.
  * Quyen do chi duoc nha khi SelectableAudioCodec::EndCompressedStream()
@@ -974,33 +1131,19 @@ bool S3PcmStreamer::PushPcm(const int16_t* data, int samples,
     const int16_t* src = data;
     int n = samples;
     if (sample_rate > 0 && sample_rate != kOutRate) {
-        if (s_pcm_resampler_rate != sample_rate) {
-            s_pcm_resampler.Configure(sample_rate, kOutRate);
-            s_pcm_resampler_rate =
-                (s_pcm_resampler.input_sample_rate() == sample_rate)
-                    ? sample_rate : -1;   /* -1: khong resample duoc */
-            if (s_pcm_resampler_rate < 0) {
-                ESP_LOGW(TAG, "Khong cau hinh duoc resampler %d -> %d; "
-                              "coi PCM la %d Hz", sample_rate, kOutRate, kOutRate);
-            }
-        }
-        if (s_pcm_resampler_rate == sample_rate) {
-            const int out_n = s_pcm_resampler.GetOutputSamples(n);
+        if (RsPrepare(s_rs, sample_rate, kOutRate,
+                      static_cast<size_t>(samples))) {
+            const int out_n = RsProcess(s_rs, data, samples);
             if (out_n > 0) {
-                if (static_cast<size_t>(out_n) > s_pcm_rs_cap) {
-                    heap_caps_free(s_pcm_rs_buf);
-                    s_pcm_rs_buf = static_cast<int16_t*>(
-                        heap_caps_malloc(static_cast<size_t>(out_n) * sizeof(int16_t),
-                                         MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
-                    s_pcm_rs_cap = s_pcm_rs_buf != nullptr
-                                       ? static_cast<size_t>(out_n) : 0;
-                }
-                if (s_pcm_rs_buf != nullptr) {
-                    s_pcm_resampler.Process(data, n, s_pcm_rs_buf);
-                    src = s_pcm_rs_buf;
-                    n = out_n;
-                }
+                src = s_rs.buf_out;
+                n   = out_n;
             }
+        } else if (s_rs.fail_rate != sample_rate) {
+            /* Chi bao 1 lan cho moi sample rate: truoc day log nay ban
+             * ~130 lan/s khi phat radio HE-AAC 48 kHz. */
+            s_rs.fail_rate = sample_rate;
+            ESP_LOGW(TAG, "Khong du RAM cho resampler %d -> %d; "
+                          "coi PCM la %d Hz", sample_rate, kOutRate, kOutRate);
         }
     }
 

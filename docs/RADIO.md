@@ -109,6 +109,14 @@ An toàn với AAC-LC (decoder chỉ dùng SBR khi bitstream có extension). H�
 48 kHz → 24 kHz trước khi encode Opus cho WROOM (`kOutRate = 24000`), nên đường
 ra loa không bị đổi tốc độ.
 
+Resampler đó là **polyphase 16 tap / 256 pha** tự tính trong
+`s3_pcm_streamer.cc` (bảng hệ số 8 KB PSRAM, chỉ dựng lại khi đổi sample rate).
+Không dùng `OpusResampler` (SILK) được: nhánh decoder của SILK chỉ nhận input
+8/12/16 kHz (nên 48000 → 24000 luôn fail), và SILK không hỗ trợ 44100. Bản cũ
+gọi `Configure()` lại mỗi packet khi fail nên log `Failed to initialize
+resampler` ~130 lần/s và nhạc/radio phát nhanh ~2× (48k bị coi là 24k).
+
+
 Frame HE-AAC có thể là 2048 sample (không phải 1024), nên `dec_out_vec_` phải
 được grow khi decoder trả `ESP_AUDIO_ERR_BUFF_NOT_ENOUGH` — `PlayLoopCompressed()`
 đã làm việc này.

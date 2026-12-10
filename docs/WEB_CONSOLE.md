@@ -110,7 +110,7 @@ status + ô nhập chat).
 | Route | Body | Tác dụng |
 |---|---|---|
 | `GET /` | — | Trang UI. Trả `ETag` = FNV-1a của `index.html` nhúng + `Cache-Control: no-cache`: trình duyệt luôn revalidate, firmware mới → hash đổi → tải trang mới (trước đây `immutable, max-age=86400` khiến browser giữ UI cũ cả ngày sau khi nạp bản sửa lỗi) |
-| `GET /api/state` | — | Snapshot: `ok`, device_state, `ai_ready`, `uptime` (giây), `heap`/`psram` (KB), `wifi` (`connected`, `ssid`, `ip`, `rssi`, `saved[]`), ap, `mdns` (`hostname`), audio path, mic (`enabled`, `active`, `test`, `type`), bt (`a2dp`, `a2dp_name`), ble (`saved[]`), pcm_stream, chat (120 dòng cuối) |
+| `GET /api/state` | — | Snapshot: `ok`, device_state, `ai_ready`, `uptime` (giây), `heap`/`psram` (KB), `wifi` (`connected`, `ssid`, `ip`, `rssi`, `saved[]`), ap, `mdns` (`hostname`), audio path, mic (`enabled`, `active`, `test`, `type`), bt (`a2dp`, `a2dp_name`), ble (`saved[]`), `server` (`ota_url`, `music_url`), pcm_stream, chat (120 dòng cuối) |
 | `GET /api/events` | — | **SSE stream** (text/event-stream): `event: state` = full state JSON khi state đổi hoặc mỗi 5s; `event: line` = từng dòng chat mới `{r,t,ts}`; comment `:ka` heartbeat 10s. Chạy trong task riêng (`web_sse`) qua `httpd_req_async_handler_begin/complete` vì httpd single-threaded — handler trả về ngay, không block API khác. |
 | `POST /api/chat` | `{text}` | Gui text turn khi WiFi/AI san sang; mic co the bat, audio TTS van theo output da chon |
 | `POST /api/mic` | `{enabled}` | Bat/tat microphone voice input; khong tat loa/TTS va khong anh huong text chat |
@@ -122,6 +122,7 @@ status + ô nhập chat).
 | `POST /api/wifi/disconnect` | `{}` | Ngắt STA (`Suspend()` + `esp_wifi_disconnect()`, đặt cờ `manual_disconnect` để không tự nối lại); AP vẫn chạy |
 | `POST /api/wifi/remove` | `{ssid}` | Xoá 1 SSID khỏi `SsidManager` (404 nếu không có), không reboot |
 | `POST /api/wifi/clear` | `{}` | Xóa WiFi đã lưu + reboot |
+| `POST /api/server` | `{ota_url, music_url}` | `ota_url` → NVS `wifi/ota_url` (server AI/OTA self-hosted, rỗng = mặc định `api.tenclass.net`); `music_url` → NVS `wifi/music_url` (server nhạc `GET /stream_pcm?song=&artist=`, rỗng = `DEFAULT_MUSIC_URL`); validate `http(s)://`, độ dài ≤ 200; reboot. `music_url` chỉ ghi khi có mặt trong body |
 | `POST /api/ble/connect` | `{name,arg?}` | Gửi `connect <arg\|name>` sang WROOM; không cần mật khẩu. Khi WROOM báo `A2DP_CONNECTED` (kèm ` | peer=<tên>`), S3 lưu tên thiết bị vừa kết nối vào BLE list (NVS `ble`) — ưu tiên tên trong `pending`, nếu không có thì dùng tên WROOM báo (auto-reconnect / kết nối từ phía điện thoại) |
 | `POST /api/ble/scan` | `{}` | Gửi `scan` sang WROOM (~13 s); kết quả WROOM in ra được UI bắt từ dòng chat `r:"wroom"` (`  N) [audio] <tên> <MAC> rssi <dBm>`). WROOM in `cm02-event:devices-ready` (hoặc `devices-empty`) khi quét xong → UI kết thúc trạng thái "Dang quet..." ngay; fallback timeout 55 s |
 | `POST /api/ble/disconnect` | `{}` | Gửi `disconnect` sang WROOM (ngắt A2DP). UI khoá nút (`wroomDisconnectPending`) tới khi `/api/state` báo `bt.a2dp=false`, tối đa 8 s; watchdog 12 s + `api()` timeout 15 s đảm bảo nút luôn mở lại được |

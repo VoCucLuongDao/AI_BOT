@@ -216,6 +216,7 @@ html{scrollbar-color:#3a4763 #0f1420;scrollbar-width:thin}
   <h2>CAI DAT HE THONG</h2>
   <select id="set-nav" style="width:100%;margin-bottom:8px">
     <option value="wifi">WiFi (STA)</option>
+    <option value="server">AI server / nhac</option>
     <option value="ble">BLE — loa Bluetooth</option>
     <option value="sys">He thong</option>
   </select>
@@ -236,6 +237,20 @@ html{scrollbar-color:#3a4763 #0f1420;scrollbar-width:thin}
         <button id="btn-wifi-cancel">Huy</button>
       </div>
     </div>
+  </div>
+
+  <!-- SERVER PANEL -->
+  <div class="panel" id="p-server">
+    <div class="kv" id="srv-current"></div>
+    <div class="note" style="margin-top:4px">Server AI (OTA): lay cau hinh mqtt/websocket, tra loi hoi dap, tin tuc va truyen.</div>
+    <input id="srv-ota-url" placeholder="http://IP:8003/xiaozhi/ota/" style="width:100%;margin-top:6px">
+    <div class="note" style="margin-top:4px">Server nhac: API /stream_pcm?song=&amp;artist= (JSON: artist,title,audio_url,...).</div>
+    <input id="srv-music-url" placeholder="http://IP:5005" style="width:100%;margin-top:6px">
+    <div class="row" style="margin-top:6px">
+      <button class="primary" id="btn-srv-save">Luu &amp; Khoi dong lai</button>
+      <button id="btn-srv-clear">Mac dinh</button>
+    </div>
+    <div class="note" style="margin-top:8px">De trong = dung mac dinh. OTA: server xiaozhi self-hosted (mac dinh port 8003) co the chay tai Viet Nam voi ASR/LLM/TTS tieng Viet. Nhac: server phai tra JSON cung dinh dang voi server goc.</div>
   </div>
 
   <!-- BLE PANEL -->
@@ -1254,6 +1269,21 @@ function updateState(st) {
       '/" target="_blank">' + apIp + '</a></b>';
   }
 
+  /* ----- AI server (OTA override) + music server ----- */
+  if (st.server) {
+    const otaUrl = st.server.ota_url || '';
+    const musicUrl = st.server.music_url || '';
+    $('srv-current').textContent = 'OTA URL: ' + (otaUrl || '(mac dinh)') +
+      '  |  Nhac: ' + (musicUrl || '(mac dinh)');
+    /* Khong ghi de o input khi user dang go. */
+    if (document.activeElement !== $('srv-ota-url')) {
+      $('srv-ota-url').value = otaUrl;
+    }
+    if (document.activeElement !== $('srv-music-url')) {
+      $('srv-music-url').value = musicUrl;
+    }
+  }
+
   const host = (st.mdns && st.mdns.hostname) ? st.mdns.hostname : 'ai_bot';
   $('mdns-info').innerHTML = 'mDNS: <b><a href="http://' + host +
     '.local/" target="_blank">' + host + '.local</a></b>';
@@ -1381,6 +1411,25 @@ $('btn-wifi-scan').addEventListener('click', wifiscan);
 $('btn-wifi-back').addEventListener('click', () => setWifiView('saved'));
 $('btn-wifi-connect-save').addEventListener('click', wificonnectandsave);
 $('btn-wifi-cancel').addEventListener('click', closeWifiDetail);
+
+$('btn-srv-save').addEventListener('click', async () => {
+  const url = $('srv-ota-url').value.trim();
+  const music = $('srv-music-url').value.trim();
+  if (url && !/^https?:\/\//.test(url)) {
+    alert('OTA URL phai bat dau http:// hoac https://');
+    return;
+  }
+  if (music && !/^https?:\/\//.test(music)) {
+    alert('Music URL phai bat dau http:// hoac https://');
+    return;
+  }
+  await api('/api/server', 'POST', { ota_url: url, music_url: music });
+});
+$('btn-srv-clear').addEventListener('click', async () => {
+  $('srv-ota-url').value = '';
+  $('srv-music-url').value = '';
+  await api('/api/server', 'POST', { ota_url: '', music_url: '' });
+});
 
 $('btn-ble-scan').addEventListener('click', blescan);
 $('btn-ble-back').addEventListener('click', async () => {

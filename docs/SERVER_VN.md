@@ -1,0 +1,82 @@
+# Chạy server AI / nhạc tại Việt Nam
+
+Tài liệu này trả lời: *thiết bị đang lấy tin tức, nhạc, truyện từ đâu, và đổi
+sang server đặt tại Việt Nam bằng cách nào* — không cần nạp lại firmware, chỉ
+đổi 2 URL trong web UI (`http://192.168.4.1` → **CÀI ĐẶT HỆ THỐNG → AI server**).
+
+## 1. Thiết bị lấy nội dung từ đâu
+
+| Nội dung | Đường đi | Cấu hình |
+|---|---|---|
+| Hỏi đáp, **tin tức**, **kể truyện**, TTS | OTA → `mqtt`/`websocket` trong response → server AI (ASR + LLM + TTS + plugin nội dung) | NVS `wifi/ota_url`, mặc định `CONFIG_OTA_URL` = `https://api.tenclass.net/xiaozhi/ota/` (cloud xiaozhi, Trung Quốc) |
+| Nhạc online (`self.music.play_song`) | `GET <music_url>/stream_pcm?song=&artist=` → JSON → stream `audio_url` | NVS `wifi/music_url`, mặc định `DEFAULT_MUSIC_URL` = `http://www.xiaozhishop.xyz:5005` (Trung Quốc) |
+| Radio | Bảng `radio_stations_` trong `src/features/music/esp32_radio.cc` | VOV1/VOV2/VOV Mekong — **đã là server Việt Nam** (xem `docs/RADIO.md`) |
+| Mic test / PCM nội bộ | cục bộ, không qua server | — |
+
+Điểm quan trọng: **tin tức và truyện không phải firmware tải** — chúng là câu
+trả lời/TTS của server AI. Muốn nội dung Việt Nam thì đổi server AI (mục 2),
+không phải sửa code phát audio. Nhạc là ngoại lệ: firmware gọi trực tiếp API
+nhạc (mục 3).
+
+## 2. Đổi server AI sang server self-hosted tại Việt Nam
+
+1. Chạy `xiaozhi-esp32-server` (bản self-hosted) trên máy chủ trong nước, mở
+   port OTA (mặc định **8003**). Cấu hình ASR/LLM/TTS tiếng Việt và plugin tin
+   tức / kể truyện dùng nguồn Việt Nam ở phía server.
+2. Trên web UI của thiết bị: **CÀI ĐẶT HỆ THỐNG → AI server**, nhập
+   `http://<IP-hoặc-domain>:8003/xiaozhi/ota/` rồi **Lưu & Khởi động lại**.
+3. Thiết bị gọi OTA URL đó ở mỗi lần khởi động; response trả về
+   `mqtt`/`websocket` sẽ ghi đè cấu hình mặc định (`Ota::CheckVersion`).
+   Để trống + Lưu = quay về server mặc định.
+
+Điều kiện phía server: trả JSON OTA đúng schema (`mqtt` hoặc `websocket` +
+`activation` nếu bật), và chấp nhận header `Device-Id` / `Client-Id` /
+`Activation-Version` như firmware gửi. Dùng `http://` trong LAN là đủ; nếu
+`https://` thì chứng chỉ phải hợp lệ với mbedTLS (cert tự ký sẽ fail như
+`stream.vovmedia.vn`, xem `docs/RADIO.md` §1).
+
+Sau khi đổi, toàn bộ hội thoại — kể cả câu hỏi tin tức và yêu cầu kể truyện —
+do server Việt Nam xử lý; firmware không còn liên hệ `api.tenclass.net`.
+
+## 3. Đổi server nhạc
+
+Firmware gọi:
+
+```text
+GET <music_url>/stream_pcm?song=<urlencoded>&artist=<urlencoded>
+Accept: application/json
+```
+
+và đọc JSON:
+
+| Field | Bắt buộc | Ý nghĩa |
+|---|---|---|
+| `audio_url` | **có** | URL phát được (MP3; tuyệt đối, hoặc path tương đối so với `music_url`) |
+| `artist`, `title` | không | hiển thị metadata |
+| `lyric_url` | không | lyric (chế độ lyrics) |
+| `duration` | không | giây |
+
+Cách đổi: web UI **AI server → Server nhạc**, nhập `http://<IP>:<port>` (không
+cần `/stream_pcm`), Lưu & Khởi động lại. Hoặc ghi NVS `wifi/music_url`. Để
+trống = dùng `DEFAULT_MUSIC_URL`.
+
+Lưu ý:
+
+- Server phải trả **đúng path và đúng JSON** ở trên; firmware không có cơ chế
+  khác để tìm bài. Nếu API của bạn khác định dạng, viết một adapter nhỏ
+  (Python/Node) chuyển sang định dạng này rồi trỏ `music_url` vào adapter.
+- `audio_url` trả MP3 44.1 kHz hay 48 kHz đều được: `S3PcmStreamer::PushPcm()`
+  resample polyphase 16 tap/256 pha về 24 kHz mono trước khi encode Opus cho
+  WROOM (trước đây chỉ có SILK nên 48 kHz fail và phát nhanh ~2×).
+- Âm thanh vẫn đi qua WROOM (A2DP) như mọi nguồn khác; nhạc tự pause khi có
+  lượt hội thoại và resume sau đó (`SetDeviceState`).
+
+## 4. Kiểm tra nhanh
+
+| Kiểm tra | Kỳ vọng |
+|---|---|
+| `GET /api/state` | `server.ota_url`, `server.music_url` đúng giá trị đã lưu (rỗng = mặc định) |
+| Log khởi động | `Ota: Check version URL: ...` trỏ server mới |
+| Log khi phát nhạc | `Esp32Music: API URL: http://.../stream_pcm?...` |
+| Log radio/nhạc 48 kHz | không còn `Failed to initialize resampler`; nhạc/radio đúng tốc độ |
+| Nếu thiếu RAM | `Khong du RAM cho resampler ...` chỉ in **1 lần cho mỗi sample rate** rồi thôi |

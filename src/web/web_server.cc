@@ -29,6 +29,7 @@
 #include "ai_bot_dns.h"
 #include "ota_server.h"
 #include "s3_pcm_streamer.h"
+#include "settings.h"
 #include "ssid_manager.h"
 #include "system_info.h"
 #include "web_console.h"
@@ -273,6 +274,18 @@ cJSON* BuildStateJson() {
     cJSON_AddItemToObject(root, "mic", mic);
 
     cJSON_AddBoolToObject(root, "pcm_stream", S3PcmStreamer::IsActive());
+
+    /* AI server override: NVS wifi/ota_url. Rong = OTA mac dinh
+     * (api.tenclass.net). Gia tri custom duoc CheckVersion("") doc qua
+     * Ota::GetCheckVersionUrl() -> response mqtt/websocket ghi de config.
+     * music_url: server nhac rieng (API /stream_pcm), rong = DEFAULT_MUSIC_URL. */
+    cJSON* srv = cJSON_CreateObject();
+    cJSON_AddStringToObject(srv, "ota_url",
+                            Settings("wifi", false).GetString("ota_url").c_str());
+    cJSON_AddStringToObject(srv, "music_url",
+                            Settings("wifi", false).GetString("music_url").c_str());
+    cJSON_AddItemToObject(root, "server", srv);
+
     AddChatJson(root);
     return root;
 }
@@ -533,6 +546,70 @@ esp_err_t HandleWifiSave(httpd_req_t* req) {
     g_manual_disconnect = false;
     SsidManager::GetInstance().AddSsid(ssid, password);
     web_console::Notify("da luu WiFi '" + ssid + "' vao NVS - khoi dong lai...");
+
+    auto* app = &Application::GetInstance();
+    app->Schedule([app]() { app->Reboot(); });
+
+    cJSON* root = cJSON_CreateObject();
+    cJSON_AddBoolToObject(root, "ok", true);
+    cJSON_AddStringToObject(root, "message", "saved, rebooting");
+    return SendJson(req, root);
+}
+
+/* POST /api/server {"ota_url": "...", "music_url": "..."} - doi server AI
+ * (OTA) va server nhac (API /stream_pcm) sang server khac, vd server
+ * xiaozhi self-hosted + dich vu nhac tai Viet Nam. Gia tri rong = xoa
+ * override, ve mac dinh. Ghi NVS roi reboot giong HandleWifiSave.
+ * music_url chi bi ghi khi co trong JSON (client cu khong gui -> giu nguyen). */
+esp_err_t HandleServerSave(httpd_req_t* req) {
+    if (GuardApOnly(req) != ESP_OK) return ESP_OK;
+    cJSON* body = ParseBody(req);
+    if (body == nullptr) {
+        return SendError(req, 400, "bad json");
+    }
+    const std::string ota_url = Trim(JsonStr(body, "ota_url"));
+    const bool have_music = cJSON_GetObjectItem(body, "music_url") != nullptr;
+    const std::string music_url = Trim(JsonStr(body, "music_url"));
+    cJSON_Delete(body);
+
+    if (ota_url.size() > 200 ||
+        (!ota_url.empty() &&
+         ota_url.rfind("http://", 0) != 0 &&
+         ota_url.rfind("https://", 0) != 0)) {
+        return SendError(req, 400,
+                         "ota_url phai bat dau http:// hoac https:// (rong = mac dinh)");
+    }
+    if (music_url.size() > 200 ||
+        (!music_url.empty() &&
+         music_url.rfind("http://", 0) != 0 &&
+         music_url.rfind("https://", 0) != 0)) {
+        return SendError(req, 400,
+                         "music_url phai bat dau http:// hoac https:// (rong = mac dinh)");
+    }
+
+    {
+        Settings settings("wifi", true);
+        if (ota_url.empty()) {
+            settings.EraseKey("ota_url");
+        } else {
+            settings.SetString("ota_url", ota_url);
+        }
+        if (have_music) {
+            if (music_url.empty()) {
+                settings.EraseKey("music_url");
+            } else {
+                settings.SetString("music_url", music_url);
+            }
+        }
+    }
+    web_console::Notify(ota_url.empty()
+        ? "AI server: da ve OTA mac dinh, khoi dong lai..."
+        : "AI server OTA: " + ota_url + " - khoi dong lai...");
+    if (have_music) {
+        web_console::Notify(music_url.empty()
+            ? "Nhac: da ve server mac dinh"
+            : "Nhac: server " + music_url);
+    }
 
     auto* app = &Application::GetInstance();
     app->Schedule([app]() { app->Reboot(); });
@@ -1071,6 +1148,7 @@ const httpd_uri_t kRoutes[] = {
     { .uri = "/api/wifi/disconnect", .method = HTTP_POST, .handler = HandleWifiDisconnect },
     { .uri = "/api/wifi/remove",     .method = HTTP_POST, .handler = HandleWifiRemove },
     { .uri = "/api/wifi/clear",      .method = HTTP_POST, .handler = HandleWifiClear },
+    { .uri = "/api/server",          .method = HTTP_POST, .handler = HandleServerSave },
     { .uri = "/api/ble/connect",     .method = HTTP_POST, .handler = HandleBleConnect },
     { .uri = "/api/ble/scan",        .method = HTTP_POST, .handler = HandleBleScan },
     { .uri = "/api/ble/list",        .method = HTTP_POST, .handler = HandleBleList },
@@ -1098,7 +1176,7 @@ esp_err_t Start() {
     config.send_wait_timeout = 15;
     config.recv_wait_timeout = 10;
     config.max_open_sockets = 7;
-    /* 22 route web + 4 route OTA (ota_server) = 26 handler: de 24 thi 2
+    /* 23 route web + 4 route OTA (ota_server) = 27 handler: de 24 thi 2
      * route OTA cuoi (/assets, /assets_upload) khong dang ky duoc ->
      * log "httpd_uri: no slots left" va OTA/assets khong dung duoc. */
     config.max_uri_handlers = 32;
