@@ -200,12 +200,16 @@ struct PcmFifo {
 /* Cung encoder 24 kHz mono voi mic, nhung du lieu do AudioCodec::Write
  * day vao (PushPcm) thay vi doc I2S. FIFO + mutex rieng vi producer la
  * task audio player, khong phai task stream. */
-constexpr int      kPcmBitrate       = 32000;   /* bps mono: du cho nhac */
+constexpr int      kPcmBitrate       = 48000;   /* bps mono: 48 kbps cho nhac/radio.
+                                                  Truoc la 32 kbps (du cho giong noi)
+                                                  -> nhac/radio nghe "hiss/mo". 48 kbps
+                                                  van chi ~120 B/goi 20 ms, khong dang ke
+                                                  tren TCP noi bo. */
 /* Complexity 3 giong nhu mic stream: do duoc complexity 5 > 20 ms/frame
  * tren S3 -> vuot chu ky 20 ms, task chiem 100% CPU va TWDT ban. */
 constexpr int      kPcmComplexity    = 3;
 constexpr int      kPcmIdleStopMs    = 12000;   /* het nhac -> OPUS_END */
-constexpr int      kPcmMaxPushWaitMs = 250;     /* backpressure toi da */
+constexpr int64_t  kPcmPushWaitMaxUs = 5000000; /* chan an toan: 5 s */
 constexpr int64_t  kPcmLaunchRetryUs = 3000000; /* 3 s sau khi launch fail */
 
 PcmFifo            s_pcm_fifo;                  /* 24 kHz mono, PSRAM */
@@ -217,6 +221,7 @@ volatile bool      s_voice_active;    /* voice AI dang forward Opus */
 volatile int64_t   s_voice_last_us;   /* lan cuoi con thay goi voice */
 volatile int64_t   s_pcm_last_push_us;
 int64_t            s_pcm_launch_block_us;
+volatile int64_t   s_pcm_wait_max_us;   /* cho FIFO lau nhat (chan doan pace) */
 
 /* ---------- Resampler PCM tong quat (44.1/48 kHz -> 24 kHz) ----------
  * OpusResampler (SILK) KHONG dung duoc cho duong nay:
@@ -483,15 +488,19 @@ int MicStepTimed(int16_t* mic_buf, PcmFifo& fifo) {
  * TWDT ban moi 10 s. Complexity 3 du chat luong o 24-32 kbps ma chi ~5-8 ms. */
 OpusEncoder* CreateEncoder(int application, int bitrate, int complexity,
                            int signal) {
+    const size_t enc_size = opus_encoder_get_size(kOutChannels);
     OpusEncoder* enc = static_cast<OpusEncoder*>(
-        heap_caps_malloc(opus_encoder_get_size(kOutChannels),
-                         MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
+        heap_caps_malloc(enc_size, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
     if (enc == nullptr) {
         enc = static_cast<OpusEncoder*>(
-            heap_caps_malloc(opus_encoder_get_size(kOutChannels),
-                             MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+            heap_caps_malloc(enc_size, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
         if (enc != nullptr) {
-            ESP_LOGW(TAG, "Encoder state o PSRAM (internal RAM khong du block)");
+            ESP_LOGW(TAG, "Encoder state o PSRAM (can %u B, internal con %u B, "
+                          "block lon nhat %u B)",
+                     static_cast<unsigned>(enc_size),
+                     static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL)),
+                     static_cast<unsigned>(heap_caps_get_largest_free_block(
+                         MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT)));
         }
     }
     if (enc == nullptr) {
@@ -958,6 +967,11 @@ void RunPcmStream() {
         }
         vTaskDelayUntil(&next_wake, kFrameTicks);
         if (xTaskGetTickCount() - next_wake > kMaxPacingLagTicks) {
+            /* Overdue lau = FIFO dang co backlog lon (task chay het toc do
+             * trong khi van tre nhip). Task prio 10 nen IDLE1 (prio 0) bi
+             * doi -> task_wdt ban "IDLE1 ... CPU 1: s3_mic_stream".
+             * Nhuong 1 tick roi dat lai moc nhip. */
+            vTaskDelay(1);
             next_wake = xTaskGetTickCount();
         }
     }
@@ -972,13 +986,15 @@ void RunPcmStream() {
         s_pcm_fifo.len = 0;
         xSemaphoreGive(s_pcm_mutex);
     }
-    ESP_LOGI(TAG, "PCM -> WROOM xong: %llu goi (%s, voice=%d, free int=%u/%u)",
+    ESP_LOGI(TAG, "PCM -> WROOM xong: %llu goi (%s, voice=%d, cho FIFO max %lld ms, free int=%u/%u)",
              packets,
              s_stop_requested ? "lenh stop" : "het du lieu",
              (int)s_voice_active,
+             (long long)(s_pcm_wait_max_us / 1000),
              (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
              (unsigned)heap_caps_get_largest_free_block(
                  MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
+    s_pcm_wait_max_us = 0;
     heap_caps_free(out);
     heap_caps_free(frame);
     opus_encoder_destroy(opus_enc);
@@ -1162,16 +1178,26 @@ bool S3PcmStreamer::PushPcm(const int16_t* data, int samples,
         }
     }
 
-    /* Backpressure: day la "dong ghi I2S" cua duong WROOM. Neu FIFO day,
-     * cho encoder hut bot (toi da kPcmMaxPushWaitMs) de audio player khong
-     * chay nhanh hon thoi gian thuc; het han thi bo bot frame. */
+    /* Backpressure THUC SU - day la "dong ghi I2S" cua duong WROOM.
+     * Task stream hut dung 960 B moi 20 ms, nen "cho FIFO con cho" chinh
+     * la pace thoi gian thuc cho audio player.
+     * Truoc day chi cho toi da 250 ms roi DROP: player giai ma nhanh hon
+     * thoi gian thuc (buffer HTTP 32-48 KB, decoder chay het toc luc) nen
+     * FIFO luon day -> rot hang chuc giay audio: log "FIFO nhac day: drop
+     * 1024 byte" lap lai (lan 1..1801 trong 1 lan phat radio) va tieng
+     * nghe bi cat/nhieu. Ngoai ra task stream bi "overdue" lien tuc nen
+     * IDLE1 khong duoc chay -> task_wdt ban (IDLE1, CPU 1: s3_mic_stream).
+     * Bay gio: block toi khi co cho. Chi bo cuoc khi task stream da chet
+     * (s_active=false), bi lenh stop, hoac voice AI lay quyen PCM; chan an
+     * toan 5 s de khong bao gio treo player vinh vien. */
     const size_t bytes = static_cast<size_t>(n) * sizeof(int16_t);
-    int waited_ms = 0;
-    while (s_pcm_fifo.Free() < bytes && s_active && !s_stop_requested &&
-           waited_ms < kPcmMaxPushWaitMs) {
+    const int64_t wait_t0 = esp_timer_get_time();
+    while (s_pcm_fifo.Free() < bytes && s_active && !s_stop_requested) {
+        if (esp_timer_get_time() - wait_t0 > kPcmPushWaitMaxUs) {
+            break;
+        }
         xSemaphoreGive(s_pcm_mutex);
         vTaskDelay(pdMS_TO_TICKS(5));
-        waited_ms += 5;
         if (xSemaphoreTake(s_pcm_mutex, pdMS_TO_TICKS(100)) != pdTRUE) {
             return false;
         }
@@ -1179,6 +1205,10 @@ bool S3PcmStreamer::PushPcm(const int16_t* data, int samples,
             xSemaphoreGive(s_pcm_mutex);
             return false;
         }
+    }
+    const int64_t wait_us = esp_timer_get_time() - wait_t0;
+    if (wait_us > s_pcm_wait_max_us) {
+        s_pcm_wait_max_us = wait_us;
     }
     const size_t pushed = s_pcm_fifo.Push(
         reinterpret_cast<const uint8_t*>(src), bytes);
