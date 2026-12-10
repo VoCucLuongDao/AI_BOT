@@ -858,7 +858,8 @@ void Application::OnWakeWordDetected() {
              * -> mat goi dau va chu ky "xac nhan" cua server. Nghi 2 ms moi
              * 8 goi (~15 KB/s) la du de khong con mat goi. */
             if ((++sent % 8) == 0) {
-                vTaskDelay(pdMS_TO_TICKS(2));
+                /* 1 tick = 10 ms (pdMS_TO_TICKS(2) = 0 o HZ=100 -> khong ngu). */
+                vTaskDelay(1);
             }
         }
         // Set the chat state to wake word detected
@@ -1207,7 +1208,8 @@ void Application::WakeWordInvoke(const std::string& wake_word) {
                 /* Xem ghi chu o OnWakeWordDetected(): nghi 2 ms moi 8 goi
                  * de khong ban ~62 goi UDP cung luc lam nghen lwIP. */
                 if ((++sent % 8) == 0) {
-                    vTaskDelay(pdMS_TO_TICKS(2));
+                    /* 1 tick = 10 ms (pdMS_TO_TICKS(2) = 0 o HZ=100 -> khong ngu). */
+                    vTaskDelay(1);
                 }
             }
         }

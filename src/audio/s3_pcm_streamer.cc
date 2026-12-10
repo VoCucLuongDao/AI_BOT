@@ -60,6 +60,15 @@ constexpr uint32_t kFallbackStackBytes = 24 * 1024;  /* xTaskCreate fallback 24 
 /* Nhip 20 ms = 2 tick (CONFIG_FREERTOS_HZ=100) -> vTaskDelayUntil ngu that su. */
 constexpr TickType_t kFrameTicks        = pdMS_TO_TICKS(20);
 constexpr TickType_t kMaxPacingLagTicks = pdMS_TO_TICKS(400);
+/* QUAN TRONG: voi CONFIG_FREERTOS_HZ=100 thi pdMS_TO_TICKS(1..9) = 0 va
+ * vTaskDelay(0) KHONG ngu -> vong cho thanh busy-loop chiem 100% CPU.
+ * Truoc day vong cho FIFO trong PushPcm va vong "chua co frame" cua task
+ * stream dung pdMS_TO_TICKS(5)/pdMS_TO_TICKS(2) = 0 tick, nen task stream
+ * (prio 10) va task phat (prio 6) quay lien tuc: IDLE1 bi doi -> task_wdt,
+ * IDLE1/CPU1 khong con thoi gian cho task wake word (prio 3) -> khong goi
+ * duoc AI khi dang phat tin tuc/nhac, va tieng bi ngat quang.
+ * Moi cho cho ngan phai dung it nhat 1 tick (10 ms). */
+constexpr TickType_t kShortSleepTicks   = 1;
 
 volatile bool s_stop_requested;
 volatile bool s_active;
@@ -418,7 +427,7 @@ int MicStep(int16_t* mic_buf, PcmFifo& fifo) {
     }
     AudioCodec* codec = Board::GetInstance().GetAudioCodec();
     if (codec == nullptr) {
-        vTaskDelay(pdMS_TO_TICKS(1));
+        vTaskDelay(kShortSleepTicks);
         return 0;
     }
     /* Mic idle -> AudioService tat codec input sau ~15 s khong hoat dong.
@@ -437,7 +446,7 @@ int MicStep(int16_t* mic_buf, PcmFifo& fifo) {
         const int got = codec->ReadInput(
             reinterpret_cast<int16_t*>(fifo.buf + wpos), kMicChunkSamples);
         if (got <= 0) {
-            vTaskDelay(pdMS_TO_TICKS(1));
+            vTaskDelay(kShortSleepTicks);
             return 0;
         }
         fifo.Commit(static_cast<size_t>(got) * sizeof(int16_t));
@@ -447,7 +456,7 @@ int MicStep(int16_t* mic_buf, PcmFifo& fifo) {
      * roi Push de FIFO tu wrap 2 doan. Hiếm: ~1 lan / 48 MicStep. */
     const int got = codec->ReadInput(mic_buf, kMicChunkSamples);
     if (got <= 0) {
-        vTaskDelay(pdMS_TO_TICKS(1));
+        vTaskDelay(kShortSleepTicks);
         return 0;
     }
     /* Read co the tra it hon requested (I2S underrun): chi push phan
@@ -800,7 +809,9 @@ void RunMicStream() {
         /* Mic stream khong co "het file": doc them khi FIFO con trong.
          * Neu gan day thi vong drain o tren se tu hut. */
         if (fifo.Free() < kOpusFramePcmBytes * 4 && fifo.len > 0) {
-            vTaskDelay(pdMS_TO_TICKS(2));
+            /* Cho FIFO hut bot (1 tick = 10 ms). Truoc day pdMS_TO_TICKS(2)
+             * = 0 tick -> vong lap quay 100% CPU o prio 10. */
+            vTaskDelay(kShortSleepTicks);
             continue;
         }
         MicStepTimed(mic_buf, fifo);
@@ -952,7 +963,7 @@ void RunPcmStream() {
                     static_cast<int64_t>(kPcmIdleStopMs) * 1000) {
                 break;   /* het nhac */
             }
-            vTaskDelay(pdMS_TO_TICKS(5));
+            vTaskDelay(kShortSleepTicks);
             next_wake = xTaskGetTickCount();
             continue;
         }
@@ -1197,7 +1208,7 @@ bool S3PcmStreamer::PushPcm(const int16_t* data, int samples,
             break;
         }
         xSemaphoreGive(s_pcm_mutex);
-        vTaskDelay(pdMS_TO_TICKS(5));
+        vTaskDelay(kShortSleepTicks);
         if (xSemaphoreTake(s_pcm_mutex, pdMS_TO_TICKS(100)) != pdTRUE) {
             return false;
         }

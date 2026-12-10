@@ -317,6 +317,15 @@ normal `pio run`.
   the same AP connected fine on the next attempt. The AP channel *must* follow
   the STA (single radio), so the web UI client always drops ~1–2 s per switch —
   that is why the UI polls `/api/state` instead of trusting one `fetch()`.
+- **`CONFIG_FREERTOS_HZ=100` → `pdMS_TO_TICKS(<10)` = 0.** `vTaskDelay(0)`
+  does not sleep, so a "short wait" loop becomes a 100 %-CPU busy-loop that
+  starves everything of equal/lower priority on that core. This was the root
+  cause of `task_wdt: IDLE1 ... stream_play` and of the wake word being deaf
+  while radio/news played (`Ringbuffer of AFE(FEED) is full` ~30 lines/s,
+  `AFE fetch: 4 frames/8500ms`): `PushPcm`, the stream task's "no frame yet"
+  wait and the wake-word packet pacing all used `pdMS_TO_TICKS(1..5)`.
+  Always use at least **1 tick (10 ms)** for short sleeps in the audio path
+  (`kShortSleepTicks` in `s3_pcm_streamer.cc`).
 - **Never walk the PSRAM heap from a task.** `HeapWatchdogTask` used to call
   `heap_caps_check_integrity(MALLOC_CAP_SPIRAM)` every 5 s; `tlsf_walk_pool`
   holds the heap lock while it walks 8 MB of free-list, so every allocation
