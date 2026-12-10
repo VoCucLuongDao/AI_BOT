@@ -43,6 +43,9 @@ public:
     virtual bool SetOutputSampleRate(int sample_rate);
 
     virtual void OutputData(std::vector<int16_t>& data);
+    /* Ghi PCM truc tiep khong qua vector trung gian (duong nhac/radio:
+     * moi frame truoc day phai cap phat 1 vector tren heap internal). */
+    void OutputData(const int16_t* data, int samples) { Write(data, samples); }
     virtual bool InputData(std::vector<int16_t>& data);
     /* Doc PCM tho vao buffer caller cap; tra ve so sample doc duoc
      * (<= samples), 0 = chua co du lieu. Khac InputData: khong qua

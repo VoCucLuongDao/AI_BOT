@@ -317,6 +317,20 @@ normal `pio run`.
   the same AP connected fine on the next attempt. The AP channel *must* follow
   the STA (single radio), so the web UI client always drops ~1–2 s per switch —
   that is why the UI polls `/api/state` instead of trusting one `fetch()`.
+- **Never walk the PSRAM heap from a task.** `HeapWatchdogTask` used to call
+  `heap_caps_check_integrity(MALLOC_CAP_SPIRAM)` every 5 s; `tlsf_walk_pool`
+  holds the heap lock while it walks 8 MB of free-list, so every allocation
+  (music player vectors, HTTP chunks, lwIP) stalled for tens of ms → choppy
+  radio, `FIFO nhac day: drop`, and the PCM task exiting. It also panicked
+  (`Cache error / MMU entry fault` inside `tlsf_walk_pool`) as soon as any
+  block metadata was damaged. Only the internal heap is checked now
+  (1 s/lần), plus a cheap free/largest stats line every 60 s.
+- **No per-frame heap churn on the audio path.** `AudioStreamPlayer::
+  OutputPcmFrame`/`OutputPcmDirect` used to allocate 2–3 `std::vector<int16_t>`
+  per decoded frame (~21 ms, ≈300 KB/s) in internal RAM; that fragmented DRAM
+  until `free sram` sat at 18–23 KB and the Opus encoder fell back to PSRAM
+  (`Encoder state o PSRAM`). They now reuse `mono_scratch_`/`amp_scratch_`/
+  `out_scratch_` and write through `AudioCodec::OutputData(const int16_t*, int)`.
 - `src/display/display.cc` (the `NoDisplay` stub) logs what *would* be shown at
   `ESP_LOGI`, not `ESP_LOGW` — those lines are traces, not warnings, and used to
   drown real warnings in the serial log.

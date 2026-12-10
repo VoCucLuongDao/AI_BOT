@@ -1,4 +1,4 @@
-﻿/**
+/**
  * @file audio_stream_player.cc
  * @brief Implementation of the base audio stream player.
  *
@@ -560,44 +560,49 @@ void AudioStreamPlayer::OutputPcmFrame(int16_t* pcm_in, int total_samples,
                                         int channels, int sample_rate,
                                         int frame_duration_ms)
 {
-    int16_t* final_pcm   = pcm_in;
-    int      final_count = total_samples;
-
     /* Mono downmix */
-    std::vector<int16_t> mono_buf;
+    int16_t* mono_pcm = pcm_in;
+    int      mono_count = total_samples;
     if (channels == 2) {
         int spc = total_samples / 2;
-        mono_buf.resize(spc);
-        for (int i = 0; i < spc; ++i) {
-            mono_buf[i] = (int16_t)((pcm_in[i * 2] + pcm_in[i * 2 + 1]) / 2);
+        /* Tai dung buffer (xem audio_stream_player.h): khong cap phat
+         * vector moi frame tren heap internal. */
+        if (mono_scratch_.size() < static_cast<size_t>(spc)) {
+            mono_scratch_.resize(spc);
         }
-        final_pcm   = mono_buf.data();
-        final_count = spc;
+        for (int i = 0; i < spc; ++i) {
+            mono_scratch_[i] = (int16_t)((pcm_in[i * 2] + pcm_in[i * 2 + 1]) / 2);
+        }
+        mono_pcm   = mono_scratch_.data();
+        mono_count = spc;
     }
 
     /* Volume amplification */
-    std::vector<int16_t> amp_buf(final_count);
-    for (int i = 0; i < final_count; ++i) {
-        int32_t s = (int32_t)(final_pcm[i] * volume_factor_);
+    if (amp_scratch_.size() < static_cast<size_t>(mono_count)) {
+        amp_scratch_.resize(mono_count);
+    }
+    int16_t* amp_pcm = amp_scratch_.data();
+    for (int i = 0; i < mono_count; ++i) {
+        int32_t s = (int32_t)(mono_pcm[i] * volume_factor_);
         if (s > INT16_MAX)      s = INT16_MAX;
         else if (s < INT16_MIN) s = INT16_MIN;
-        amp_buf[i] = (int16_t)s;
+        amp_pcm[i] = (int16_t)s;
     }
 
     /* Notify FFT callback (handled externally by Application) */
-    size_t pcm_bytes = final_count * sizeof(int16_t);
+    size_t pcm_bytes = static_cast<size_t>(mono_count) * sizeof(int16_t);
     if (fft_callback_) {
-        fft_callback_(amp_buf.data(), pcm_bytes);
+        fft_callback_(amp_pcm, pcm_bytes);
     }
 
     /* Notify PCM callback for custom processing */
     if (pcm_callback_) {
-        pcm_callback_(amp_buf.data(), final_count, 1, sample_rate);
+        pcm_callback_(amp_pcm, mono_count, 1, sample_rate);
     }
 
     /* Output audio through direct codec path */
     if (audio_codec_) {
-        OutputPcmDirect(amp_buf.data(), final_count, 1, sample_rate);
+        OutputPcmDirect(amp_pcm, mono_count, 1, sample_rate);
     } else {
         ESP_LOGW(TAG, "No audio codec set, PCM frame dropped");
     }
@@ -625,29 +630,34 @@ void AudioStreamPlayer::OutputPcmDirect(int16_t* pcm_in, int total_samples,
     }
 
     int codec_channels = audio_codec_->output_channels();
-    std::vector<int16_t> audio_out;
 
     if (channels == 1 && codec_channels >= 2) {
-        /* Mono → Stereo: duplicate each sample */
-        audio_out.resize(total_samples * 2);
+        /* Mono ? Stereo: duplicate each sample */
+        if (out_scratch_.size() < static_cast<size_t>(total_samples) * 2) {
+            out_scratch_.resize(static_cast<size_t>(total_samples) * 2);
+        }
         for (int i = 0; i < total_samples; i++) {
-            audio_out[i * 2]     = pcm_in[i];
-            audio_out[i * 2 + 1] = pcm_in[i];
+            out_scratch_[i * 2]     = pcm_in[i];
+            out_scratch_[i * 2 + 1] = pcm_in[i];
         }
+        audio_codec_->OutputData(out_scratch_.data(), total_samples * 2);
+        return;
     } else if (channels == 2 && codec_channels == 1) {
-        /* Stereo → Mono: average channels */
+        /* Stereo ? Mono: average channels */
         int frames = total_samples / 2;
-        audio_out.resize(frames);
-        for (int i = 0; i < frames; i++) {
-            audio_out[i] = (int16_t)(((int32_t)pcm_in[i * 2] + pcm_in[i * 2 + 1]) / 2);
+        if (out_scratch_.size() < static_cast<size_t>(frames)) {
+            out_scratch_.resize(frames);
         }
-    } else {
-        /* Same channel count: pass through */
-        audio_out.assign(pcm_in, pcm_in + total_samples);
+        for (int i = 0; i < frames; i++) {
+            out_scratch_[i] = (int16_t)(((int32_t)pcm_in[i * 2] + pcm_in[i * 2 + 1]) / 2);
+        }
+        audio_codec_->OutputData(out_scratch_.data(), frames);
+        return;
     }
 
-    /* Blocking write to I2S DMA via AudioCodec */
-    audio_codec_->OutputData(audio_out);
+    /* Same channel count: pass through. Blocking write to I2S DMA via
+     * AudioCodec. */
+    audio_codec_->OutputData(pcm_in, total_samples);
 }
 
 /* ================================================================== */

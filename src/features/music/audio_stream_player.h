@@ -351,6 +351,15 @@ private:
     uint8_t* input_buffer_;
     int      input_bytes_left_;
 
+    /* ---- Buffer tam tai dung cho OutputPcmFrame/Direct ----
+     * Truoc day moi frame (~21 ms) cap phat 2-3 std::vector tren heap
+     * INTERNAL roi free ngay: ~300 KB/s churn, lam phan manh DRAM (free
+     * tut 18-23 KB, Opus encoder phai roi xuong PSRAM, cap phat that bai
+     * giua bai -> tieng gut/nhieu). Giu lai va chi resize khi can. */
+    std::vector<int16_t> mono_scratch_;
+    std::vector<int16_t> amp_scratch_;
+    std::vector<int16_t> out_scratch_;
+
     /* ---- Playback timing ---- */
     int64_t current_play_time_ms_;
     int     total_frames_decoded_;

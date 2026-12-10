@@ -204,7 +204,7 @@ constexpr int      kPcmBitrate       = 32000;   /* bps mono: du cho nhac */
 /* Complexity 3 giong nhu mic stream: do duoc complexity 5 > 20 ms/frame
  * tren S3 -> vuot chu ky 20 ms, task chiem 100% CPU va TWDT ban. */
 constexpr int      kPcmComplexity    = 3;
-constexpr int      kPcmIdleStopMs    = 2000;    /* het nhac -> OPUS_END */
+constexpr int      kPcmIdleStopMs    = 12000;   /* het nhac -> OPUS_END */
 constexpr int      kPcmMaxPushWaitMs = 250;     /* backpressure toi da */
 constexpr int64_t  kPcmLaunchRetryUs = 3000000; /* 3 s sau khi launch fail */
 
@@ -972,7 +972,13 @@ void RunPcmStream() {
         s_pcm_fifo.len = 0;
         xSemaphoreGive(s_pcm_mutex);
     }
-    ESP_LOGI(TAG, "PCM -> WROOM xong: %llu goi", packets);
+    ESP_LOGI(TAG, "PCM -> WROOM xong: %llu goi (%s, voice=%d, free int=%u/%u)",
+             packets,
+             s_stop_requested ? "lenh stop" : "het du lieu",
+             (int)s_voice_active,
+             (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
+             (unsigned)heap_caps_get_largest_free_block(
+                 MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
     heap_caps_free(out);
     heap_caps_free(frame);
     opus_encoder_destroy(opus_enc);
@@ -1105,6 +1111,15 @@ bool S3PcmStreamer::PushPcm(const int16_t* data, int samples,
     }
     /* Voice AI dang forward Opus truc tiep: khong tron PCM vao. */
     if (VoiceStreamBlocking()) {
+        /* Rate-limit: neu quyen doc quyen PCM ket qua lau (vd TTS khong
+         * gui OPUS_END), nhac/radio im hang giay ma khong ro ly do. */
+        static int64_t s_last_voice_log_us = 0;
+        const int64_t now_us = esp_timer_get_time();
+        if (now_us - s_last_voice_log_us > 3000000) {
+            s_last_voice_log_us = now_us;
+            ESP_LOGW(TAG, "PushPcm bo qua: voice AI dang giu PCM "
+                          "(s_voice_active=%d)", (int)s_voice_active);
+        }
         return false;
     }
     if (s_pcm_mutex == nullptr) {

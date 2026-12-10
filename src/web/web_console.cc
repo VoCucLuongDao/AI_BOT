@@ -33,41 +33,46 @@ const char* RoleName(web_console::Role role) {
 /* ------------------------------------------------------------------ */
 
 void HeapWatchdogTask(void*) {
-    bool reported[2] = { false, false };
+    bool reported = false;
     int tick = 0;
     for (;;) {
-        vTaskDelay(pdMS_TO_TICKS(400));
-        /* PSRAM (8 MB) walk ton CPU hon nhieu: kiem tra 400 ms/lan chi cho
-         * internal (nho, nhanh), PSRAM 5 s/lan. Task priority 1 nen khong
-         * chiem CPU cua audio, nhung van tranh giu heap lock qua lau. */
-        const bool check_psram = ((++tick % 12) == 0);
-        const uint32_t caps[] = {
-            MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT,
-            MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT,
-        };
-        const char* names[] = { "internal", "psram" };
-        for (int i = 0; i < 2; ++i) {
-            if (i == 1 && !check_psram) {
-                continue;
-            }
-            /* print_errors=true: multi_heap se in dia chi block corrupt
-             * -> doi chieu voi allocation map de khoanh vung nho bi ghi de. */
-            const bool ok = heap_caps_check_integrity(caps[i], true);
-            if (!ok && !reported[i]) {
-                reported[i] = true;
-                ESP_LOGE(TAG,
-                         "HEAP CORRUPT detected: %s heap hong luc %lld ms "
-                         "(free int=%u psram=%u)",
-                         names[i],
-                         (long long)(esp_timer_get_time() / 1000),
-                         (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
-                         (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM));
-                if (i == 1) {
-                    heap_caps_print_heap_info(MALLOC_CAP_SPIRAM);
-                }
-            } else if (ok) {
-                reported[i] = false;
-            }
+        vTaskDelay(pdMS_TO_TICKS(1000));
+        /* CHI walk heap internal (~600 KB, vai tram block, nhanh).
+         * Truoc day con walk ca heap PSRAM (8 MB) moi 5 s: tlsf_walk_pool
+         * phai doc toan bo free-list trong PSRAM va GIU HEAP LOCK trong
+         * suot thoi gian do. Moi task audio dang cap phat (std::vector
+         * trong AudioStreamPlayer, chunk HTTP, TCB) bi block hang chuc ms
+         * -> nhip 5 s bi "khung" dung luc dang phat radio/nhac, FIFO nhac
+         * day va rot frame ("FIFO nhac day: drop 1024 byte"), player tre
+         * >2 s nen task PCM tu ket thuc roi khoi dong lai.
+         * Chinh lan walk PSRAM do cung la cho panic: gap block metadata
+         * hong -> `Cache error / MMU entry fault` trong tlsf_walk_pool.
+         * Giu lai kiem tra internal (re, nhanh, bat duoc ghi de buffer
+         * nho) + in thong ke PSRAM khong walk. */
+        const bool ok = heap_caps_check_integrity(
+            MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT, true);
+        if (!ok && !reported) {
+            reported = true;
+            ESP_LOGE(TAG,
+                     "HEAP CORRUPT detected: internal heap hong luc %lld ms "
+                     "(free int=%u psram=%u)",
+                     (long long)(esp_timer_get_time() / 1000),
+                     (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
+                     (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM));
+        } else if (ok) {
+            reported = false;
+        }
+
+        /* Thong ke nhe moi 60 s: khong walk, chi doc counter. */
+        if (++tick >= 60) {
+            tick = 0;
+            ESP_LOGI(TAG, "heap: int free=%u block=%u | psram free=%u block=%u",
+                     (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
+                     (unsigned)heap_caps_get_largest_free_block(
+                         MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
+                     (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM),
+                     (unsigned)heap_caps_get_largest_free_block(
+                         MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
         }
     }
 }
