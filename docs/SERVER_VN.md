@@ -10,7 +10,7 @@ sang server đặt tại Việt Nam bằng cách nào* — không cần nạp l�
 |---|---|---|
 | Hỏi đáp, **tin tức**, **kể truyện**, TTS | OTA → `mqtt`/`websocket` trong response → server AI (ASR + LLM + TTS + plugin nội dung) | NVS `wifi/ota_url`, mặc định `CONFIG_OTA_URL` = `https://api.tenclass.net/xiaozhi/ota/` (cloud xiaozhi, Trung Quốc) |
 | Nhạc online (`self.music.play_song`) | `GET <music_url>/stream_pcm?song=&artist=` → JSON → stream `audio_url` | NVS `wifi/music_url`, mặc định `DEFAULT_MUSIC_URL` = `http://www.xiaozhishop.xyz:5005` (Trung Quốc) |
-| Radio | Bảng `radio_stations_` trong `src/features/music/esp32_radio.cc` | VOV1/VOV2/VOV Mekong — **đã là server Việt Nam** (xem `docs/RADIO.md`) |
+| Radio | Bảng `radio_stations_` trong `src/features/music/esp32_radio.cc` | VOV1/VOV2/VOV Mekong + **Hà Nội FM 90/96** — đã là nguồn Việt Nam (xem `docs/RADIO.md`) |
 | Mic test / PCM nội bộ | cục bộ, không qua server | — |
 
 Điểm quan trọng: **tin tức và truyện không phải firmware tải** — chúng là câu
@@ -70,6 +70,24 @@ Lưu ý:
   WROOM (trước đây chỉ có SILK nên 48 kHz fail và phát nhanh ~2×).
 - Âm thanh vẫn đi qua WROOM (A2DP) như mọi nguồn khác; nhạc tự pause khi có
   lượt hội thoại và resume sau đó (`SetDeviceState`).
+
+### 3.1. Vì sao không có sẵn "server nhạc Việt" mặc định?
+
+Đã khảo sát 12/2026:
+
+- **Zing MP3 / NhacCuaTui**: không có API công khai ổn định — request phải ký
+  (`sig`/`ctime`), cần cookie + geo Việt Nam, các thư viện reverse-engineer
+  (`zingmp3-api`, `nhaccuatui-api`...) đổi/hỏng liên tục và không phù hợp để
+  nhúng thẳng vào firmware.
+- **Kênh nhạc Zing** (Zing Bolero, CHẠM RADIO, XONE FM) và **VOV3** chỉ phát
+  HLS (`.m3u8`) — player hiện tại chỉ đọc một HTTP body liên tục.
+- **Đài Hà Nội FM 90/96** thì phát MP3 320k plain HTTP và **đã có sẵn** trong
+  bảng radio (mục 1, `docs/RADIO.md` §2.1) — đây là nguồn nhạc Việt công khai
+  dùng được ngay mà không cần server riêng.
+
+Vì vậy: nhạc theo tên bài → cần một server/adapter `/stream_pcm` (mục 3); nghe
+nhạc liên tục → dùng radio Hà Nội/VOV.
+
 
 ## 4. Kiểm tra nhanh
 

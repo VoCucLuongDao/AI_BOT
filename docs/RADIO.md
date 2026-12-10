@@ -61,6 +61,33 @@ VOV_MEKONG  http://stream.vovmedia.vn:8059/vovmekong
 `HttpClient::ParseUrl()` của `esp-ml307` hiểu `host:port` và tự chọn TCP thường
 khi scheme là `http`, nên không cần thêm cấu hình gì.
 
+### 2.1. Đài Hà Nội FM 90 / FM 96 (MP3, dùng được ngay)
+
+VOV3 (kênh nhạc của VOV) chỉ còn HLS nên player hiện tại không phát được. Hai
+kênh Hà Nội dưới đây vẫn phát **MP3 320 kbps qua Icecast 2.4.4, plain HTTP**,
+đã kiểm tra 12/2026 (`curl -s -m 5 -D - -o NUL <url>` → `200`, `Content-Type:
+audio/mpeg`):
+
+```text
+HANOI90  http://14.162.146.90:8000/HANOI90   (Hà Nội FM 90 - Âm nhạc)
+HANOI96  http://222.252.21.96:8000/HANOI96   (Hà Nội FM 96 - Âm nhạc)
+```
+
+- Server **chỉ chèn metadata khi client xin** `Icy-MetaData: 1`; firmware không
+  gửi header này nên stream sạch, `SourceDataLoop()` đọc MP3 trực tiếp. Nếu
+  server bật `icy-metaint` thì phải strip metadata trước khi đưa vào decoder.
+- URL là IP relay lấy từ `radio-browser.info` (country `VN`, codec `MP3`,
+  `hls=0`), có thể đổi bất cứ lúc nào. Khi chết: tra lại trong
+  `https://de1.api.radio-browser.info/json/stations/bycountrycodeexact/VN`
+  rồi cập nhật bảng `radio_stations_`.
+- `GuessDecoderType()` nhận diện hai URL này là MP3 qua chuỗi `hanoi90`/
+  `hanoi96` (URL không có đuôi `.mp3`, nếu không sẽ rơi vào default AAC).
+- Nhạc theo **tên bài** (search) vẫn phải qua server nhạc `/stream_pcm` — xem
+  `docs/SERVER_VN.md`. Zing MP3/NhacCuaTui không có API công khai ổn định
+  (phải ký request, cookie, geo VN; các repo reverse-engineer đều dễ chết) và
+  các kênh nhạc Zing (Zing Bolero, CHẠM RADIO, XONE FM) chỉ phát HLS.
+
+
 ## 3. VOV3 / VOV5 / VOV GT / VOV4: chỉ còn HLS
 
 Các kênh còn lại trong bảng (`VOV3`, `VOV5`, `VOV_GT_HN`, `VOV_GT_HCM`,

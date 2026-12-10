@@ -80,6 +80,17 @@ void Esp32Radio::InitializeRadioStations()
     radio_stations_["VOV4_DBSCL"]       = RadioStation("VOV4 ĐBSCL",                    "https://stream.vovmedia.vn/vov4dbscl",   "Dân tộc - Đồng bằng sông Cửu Long",         "Regional",             4.5f);
     radio_stations_["VOV4_HCM"]         = RadioStation("VOV4 TP.HCM",                   "https://stream.vovmedia.vn/vov4hcm",     "Dân tộc - TP.HCM",                          "Regional",             4.5f);
 
+    /* === Đài Hà Nội (MP3, plain HTTP — KHONG phai HLS) ===
+     * Nguon cong khai (radio-browser.info, 12/2026): Icecast 2.4.4 tra
+     * Content-Type audio/mpeg, 320 kbps, khong gui icy-metaint neu client
+     * khong xin Icy-MetaData -> doc duoc bang SourceDataLoop() hien tai.
+     * VOV3 (nhac) chi con HLS nen khong phat duoc; hai kenh nay la nguon
+     * nhac/giai tri Viet dang phat duoc khong can HLS.
+     * URL la IP relay tu mytuner-radio, co the doi — neu chet thi tim lai
+     * trong radio-browser.info (country VN, codec MP3, hls=0). */
+    radio_stations_["HANOI90"]          = RadioStation("Hà Nội FM 90 - Âm nhạc",       "http://14.162.146.90:8000/HANOI90", "Âm nhạc - giải trí Hà Nội (MP3 320k)",      "Music/Entertainment",  3.6f);
+    radio_stations_["HANOI96"]          = RadioStation("Hà Nội FM 96 - Âm nhạc",       "http://222.252.21.96:8000/HANOI96", "Âm nhạc - giải trí Hà Nội (MP3 320k)",      "Music/Entertainment",  3.6f);
+
     /* === VOV English === */
     radio_stations_["VOV5_ENGLISH"]     = RadioStation("VOV 5 – English 24/7",          "https://stream.vovmedia.vn/vov247",      "Kênh tiếng Anh quốc tế",                   "International",        4.0f);
 
@@ -100,6 +111,14 @@ AudioDecoderType Esp32Radio::GuessDecoderType(const std::string& url) const
     /* Check common URL patterns */
     std::string lower = url;
     std::transform(lower.begin(), lower.end(), lower.begin(), ::tolower);
+
+    /* Đài Hà Nội (Icecast MP3 320k, URL khong co duoi .mp3) — xem bang
+     * radio_stations_. Khong khop pattern nao ben duoi nen phai kiem tra
+     * truoc khi roi vao default AAC. */
+    if (lower.find("hanoi90") != std::string::npos ||
+        lower.find("hanoi96") != std::string::npos) {
+        return AudioDecoderType::MP3;
+    }
 
     if (lower.find(".aac") != std::string::npos ||
         lower.find("aacp") != std::string::npos ||
