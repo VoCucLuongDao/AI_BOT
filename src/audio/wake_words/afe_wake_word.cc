@@ -3,6 +3,7 @@
 
 #include <esp_log.h>
 #include <esp_timer.h>
+#include <esp_heap_caps.h>
 #include <algorithm>
 #include <cmath>
 #include <sstream>
@@ -115,6 +116,18 @@ bool AfeWakeWord::Initialize(AudioCodec* codec, srmodel_list_t* models_list) {
     
     afe_iface_ = esp_afe_handle_from_config(afe_config);
     afe_data_ = afe_iface_->create_from_config(afe_config);
+
+    /* Neu het RAM (internal + PSRAM) create_from_config tra NULL; moi lan
+     * feed/fetch sau do se dereference NULL -> reboot kho hieu. Bao ro va tat
+     * wake word thay vi chet ca thiet bi. */
+    if (afe_data_ == nullptr) {
+        ESP_LOGE(TAG, "AFE create_from_config tra NULL (het RAM?) - tat wake word: "
+                      "int free=%u largest=%u, psram free=%u",
+                 (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
+                 (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL),
+                 (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM));
+        return false;
+    }
 
     /* Ghi de nguong detect de biet wakenet co bao gio DETECTED khong.
      * set_wakenet_threshold tra 1 = OK, -1 = model khong ho tro. */

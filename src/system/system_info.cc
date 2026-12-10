@@ -157,6 +157,16 @@ void SystemInfo::PrintHeapStats() {
     const unsigned psram_largest = heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM);
     ESP_LOGI(TAG, "free sram: %u largest: %u minimal sram: %u | psram free: %u largest: %u",
              free_sram, largest_sram, min_free_sram, psram_free, psram_largest);
-    /* Debug: phat hien som cho heap bi ghi de (in dia chi block corrupt). */
-    heap_caps_check_integrity_all(true);
+    /* Debug: phat hien som cho heap bi ghi de (in dia chi block corrupt).
+     *
+     * TUYET DOI khong dung heap_caps_check_integrity_all() o day: no duyet ca
+     * pool PSRAM (tlsf_walk_pool tren free-list ~4.4 MB) trong khi GIU KHOA
+     * heap. Tren board nay (S3 rev v0.2 + PSRAM octal AP, IDFGH-17930) viec do
+     * gay 2 hau qua da gap that:
+     *  - moi cap phat PSRAM (player nhac, lwIP, vector) bi chan hang chuc ms
+     *    moi 10 s -> nhac/radio giat dung nhip 10 s;
+     *  - panic 'Cache error / MMU entry fault' (da tung no trong tlsf_walk_pool).
+     * Chi kiem tra internal heap: nhanh (~vai chuc us), khong dung PSRAM.
+     * PSRAM chi bao con so free/largest o dong log tren, khong walk. */
+    heap_caps_check_integrity(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT, true);
 }

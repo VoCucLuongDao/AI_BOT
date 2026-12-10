@@ -52,9 +52,17 @@ constexpr size_t   kPcmFifoBytes = 24 * 1024;
 /* Stack task phai chua opus_encode (CELT fixed-point, alloca ~20-25 KB
  * o 24 kHz mono). Uu tien PSRAM stack de tiet kiem internal RAM:
  * 32 KB internal chiet het DRAM, khien free SRAM xuong ~419 byte khi test
- * mic. PSRAM co 8 MB, bo 24 KB stack khong tac dong. Peak do duoc ~22.6 KB
- * nen 24 KB du margin. Neu PSRAM het block, roi ve internal 24 KB. */
-constexpr uint32_t kPsramStackBytes    = 24 * 1024;  /* PSRAM stack 24 KB */
+ * mic. PSRAM co 8 MB, bo 32 KB stack khong tac dong.
+ *
+ * 24 KB -> 32 KB: dinh muc 24 KB chi do duoc tren duong MIC (VOIP,
+ * "Frame Opus dau tien ... stack HWM"), con duong nhac/radio dung
+ * OPUS_APPLICATION_AUDIO (band CELT 20 ms + alloca lon hon) va chay voi
+ * encoder state trong PSRAM; peak 22.6/24 KB = chi con 1.4 KB du phong.
+ * Tran stack ghi xuong duoi vung stack = ghi de metadata heap PSRAM ngay
+ * sau no -> bieu hien rat kho doan (panic trong tlsf_walk_pool hoac trong
+ * mot task khac, vd wakenet). PSRAM con 4.4 MB nen bo them 8 KB la re.
+ * Ha xuong lai chi khi co log stack HWM thuc te cua duong nhac/radio. */
+constexpr uint32_t kPsramStackBytes    = 32 * 1024;  /* PSRAM stack 32 KB */
 constexpr uint32_t kTaskStackBytes     = 24 * 1024;  /* internal fallback 24 KB */
 constexpr uint32_t kFallbackStackBytes = 24 * 1024;  /* xTaskCreate fallback 24 KB */
 /* Nhip 20 ms = 2 tick (CONFIG_FREERTOS_HZ=100) -> vTaskDelayUntil ngu that su. */
@@ -915,6 +923,12 @@ void RunPcmStream() {
 
     TickType_t next_wake = xTaskGetTickCount();
     uint64_t packets = 0;
+    /* Chan doan giut tieng: tach thoi gian encode / gui / cho FIFO. Neu
+     * encode > 20 ms thi task khong kin nhip -> ring WROOM can (underrun)
+     * -> tieng ngat quang. In 5 s/lan de biet nguyen nhan that. */
+    int64_t enc_max_us = 0;
+    int64_t diag_last_us = esp_timer_get_time();
+    uint64_t diag_packets = 0;
     while (!s_stop_requested) {
         if (s_paused) {
             vTaskDelay(pdMS_TO_TICKS(20));
@@ -968,12 +982,18 @@ void RunPcmStream() {
             continue;
         }
 
+        const int64_t enc_t0 = esp_timer_get_time();
         const int enc_len = opus_encode(opus_enc, frame, kOpusFrameSamples,
                                         out, kOpusOutBytes);
+        const int64_t enc_dt = esp_timer_get_time() - enc_t0;
+        if (enc_dt > enc_max_us) {
+            enc_max_us = enc_dt;
+        }
         if (enc_len > 0 && start_sent && BtLink::WroomTcpConnected()) {
             if (BtLink::SendPcmPacket(BT_LINK_MSG_OPUS_DATA, out,
                                       static_cast<size_t>(enc_len))) {
                 ++packets;
+                ++diag_packets;
             }
         }
         vTaskDelayUntil(&next_wake, kFrameTicks);
@@ -984,6 +1004,23 @@ void RunPcmStream() {
              * Nhuong 1 tick roi dat lai moc nhip. */
             vTaskDelay(1);
             next_wake = xTaskGetTickCount();
+        }
+        const int64_t now_us = esp_timer_get_time();
+        if (now_us - diag_last_us >= 5000000) {
+            ESP_LOGI(TAG,
+                     "pcm 5s: %llu goi, enc max %lld ms, cho FIFO max %lld ms, "
+                     "FIFO %u/%u B, stack HWM %u B, int free %u/%u",
+                     (unsigned long long)diag_packets, (long long)(enc_max_us / 1000),
+                     (long long)(s_pcm_wait_max_us / 1000),
+                     (unsigned)s_pcm_fifo.len, (unsigned)s_pcm_fifo.cap,
+                     (unsigned)uxTaskGetStackHighWaterMark(nullptr),
+                     (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
+                     (unsigned)heap_caps_get_largest_free_block(
+                         MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
+            diag_last_us = now_us;
+            diag_packets = 0;
+            enc_max_us = 0;
+            s_pcm_wait_max_us = 0;
         }
     }
 
@@ -997,11 +1034,13 @@ void RunPcmStream() {
         s_pcm_fifo.len = 0;
         xSemaphoreGive(s_pcm_mutex);
     }
-    ESP_LOGI(TAG, "PCM -> WROOM xong: %llu goi (%s, voice=%d, cho FIFO max %lld ms, free int=%u/%u)",
+    ESP_LOGI(TAG, "PCM -> WROOM xong: %llu goi (%s, voice=%d, cho FIFO max %lld ms, "
+                  "stack HWM %u B, free int=%u/%u)",
              packets,
              s_stop_requested ? "lenh stop" : "het du lieu",
              (int)s_voice_active,
              (long long)(s_pcm_wait_max_us / 1000),
+             (unsigned)uxTaskGetStackHighWaterMark(nullptr),
              (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
              (unsigned)heap_caps_get_largest_free_block(
                  MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
@@ -1036,9 +1075,9 @@ StackType_t* AllocAlignedStack(uint32_t bytes, uint32_t caps) {
 }
 
 /* Cap (1 lan cho moi slot) vung stack cua task stream.
- * Thu tu: PSRAM 24 KB truoc (tiet kiem internal RAM, tranh chiet het DRAM
+ * Thu tu: PSRAM 32 KB truoc (tiet kiem internal RAM, tranh chiet het DRAM
  * khi test mic) -> internal 24 KB -> xTaskCreate fallback. PSRAM co 8 MB,
- * bo 24 KB stack khong tac dong. Peak stack ~22.6 KB nen 24 KB du margin. */
+ * bo 32 KB stack khong tac dong. */
 bool EnsureStreamTaskMemory(int slot) {
     if (s_task_tcb[slot] == nullptr) {
         s_task_tcb[slot] = static_cast<StaticTask_t*>(
@@ -1050,7 +1089,7 @@ bool EnsureStreamTaskMemory(int slot) {
                                                MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
         if (s_task_stack[slot] != nullptr) {
             s_task_stack_bytes[slot] = kPsramStackBytes;
-            s_task_stack_where[slot] = "PSRAM 24KB";
+            s_task_stack_where[slot] = "PSRAM 32KB";
         }
     }
     if (s_task_stack[slot] == nullptr) {
