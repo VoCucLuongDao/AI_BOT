@@ -504,10 +504,30 @@ int MicStepTimed(int16_t* mic_buf, PcmFifo& fifo) {
  * vTaskDelayUntil luon overdue -> task chiem 100% CPU0, IDLE0 chet doi va
  * TWDT ban moi 10 s. Complexity 3 du chat luong o 24-32 kbps ma chi ~5-8 ms. */
 OpusEncoder* CreateEncoder(int application, int bitrate, int complexity,
-                           int signal) {
+                           int signal, bool prefer_psram = false) {
     const size_t enc_size = opus_encoder_get_size(kOutChannels);
-    OpusEncoder* enc = static_cast<OpusEncoder*>(
-        heap_caps_malloc(enc_size, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
+    OpusEncoder* enc = nullptr;
+    /* Duong NHAC/RADIO (prefer_psram): state encoder ~44 KB. Trong khi phat
+     * radio, decoder AAC/MP3 da giu ~18 KB internal (free chi con ~26 KB),
+     * nen neu encoder lay internal truoc thi no chiet HET internal (do duoc:
+     * free tut ve 159 B) va hai buffer nho ngay sau do (frame 960 B, out
+     * 512 B) khong cap duoc -> task stream chet ngay tu frame dau ->
+     * trieu chung "moi kenh stream khong co am thanh" (10-12/2026).
+     * Uu tien PSRAM cho encoder (con 7 MB), giu internal cho lwIP/httpd/AFE. */
+    if (prefer_psram) {
+        enc = static_cast<OpusEncoder*>(
+            heap_caps_malloc(enc_size, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+        if (enc != nullptr) {
+            ESP_LOGI(TAG, "Encoder state o PSRAM (%u B) - uu tien internal RAM "
+                          "cho duong nhac/radio (internal con %u B)",
+                     static_cast<unsigned>(enc_size),
+                     static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL)));
+        }
+    }
+    if (enc == nullptr) {
+        enc = static_cast<OpusEncoder*>(
+            heap_caps_malloc(enc_size, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
+    }
     if (enc == nullptr) {
         enc = static_cast<OpusEncoder*>(
             heap_caps_malloc(enc_size, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
@@ -630,9 +650,19 @@ void RunMicStream() {
     int16_t* opus_pcm = static_cast<int16_t*>(
         heap_caps_malloc(kOpusFramePcmBytes,
                          MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
+    if (opus_pcm == nullptr) {
+        opus_pcm = static_cast<int16_t*>(
+            heap_caps_malloc(kOpusFramePcmBytes,
+                             MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+    }
     uint8_t* opus_out = static_cast<uint8_t*>(
         heap_caps_malloc(kOpusOutBytes,
                          MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
+    if (opus_out == nullptr) {
+        opus_out = static_cast<uint8_t*>(
+            heap_caps_malloc(kOpusOutBytes,
+                             MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+    }
     int16_t* mic_buf = static_cast<int16_t*>(
         heap_caps_malloc(kMicChunkBytes,
                          MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
@@ -868,7 +898,8 @@ void RunMicStream() {
  * kPcmIdleStopMs de WROOM suspend A2DP sach. */
 void RunPcmStream() {
     OpusEncoder* opus_enc = CreateEncoder(OPUS_APPLICATION_AUDIO, kPcmBitrate,
-                                          kPcmComplexity, OPUS_SIGNAL_MUSIC);
+                                          kPcmComplexity, OPUS_SIGNAL_MUSIC,
+                                          /*prefer_psram=*/true);
     if (opus_enc == nullptr) {
         /* Khong co encoder = nhac/radio se im lang du player van chay:
          * bao ro tren web thay vi de nguoi dung doan. */
@@ -876,16 +907,36 @@ void RunPcmStream() {
         return;
     }
 
+    /* Hai buffer nho nay truoc day chi lay INTERNAL: khi encoder (hoac
+     * decoder) da an het internal thi chung fail -> ca duong nhac chet. 960 B
+     * + 512 B o PSRAM la khong dang ke (FIFO 24 KB da o PSRAM). */
     int16_t* frame = static_cast<int16_t*>(
         heap_caps_malloc(kOpusFramePcmBytes,
                          MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
+    if (frame == nullptr) {
+        frame = static_cast<int16_t*>(
+            heap_caps_malloc(kOpusFramePcmBytes,
+                             MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+    }
     uint8_t* out = static_cast<uint8_t*>(
         heap_caps_malloc(kOpusOutBytes,
                          MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
+    if (out == nullptr) {
+        out = static_cast<uint8_t*>(
+            heap_caps_malloc(kOpusOutBytes,
+                             MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+    }
     if (frame == nullptr || out == nullptr) {
-        ESP_LOGE(TAG, "Khong du RAM cho buffer Opus PCM");
+        ESP_LOGE(TAG, "Khong du RAM cho buffer Opus PCM (int %u/%u, psram %u/%u)",
+                 static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL)),
+                 static_cast<unsigned>(heap_caps_get_largest_free_block(
+                     MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT)),
+                 static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_SPIRAM)),
+                 static_cast<unsigned>(heap_caps_get_largest_free_block(
+                     MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT)));
         heap_caps_free(frame);
         heap_caps_free(out);
+        web_console::Notify("[PCM] Khong du RAM cho buffer Opus nhac/radio.");
         opus_encoder_destroy(opus_enc);
         return;
     }
