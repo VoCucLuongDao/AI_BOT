@@ -63,16 +63,19 @@ void HeapWatchdogTask(void*) {
             reported = false;
         }
 
-        /* Thong ke nhe moi 60 s: khong walk, chi doc counter. */
+        /* Thong ke nhe moi 60 s: internal walk (nho, ~vai chuc us) + PSRAM
+         * CHI total (hang so, KHONG walk).
+         * Truoc day con goi get_largest_free_block(MALLOC_CAP_SPIRAM): ham do
+         * walk toan bo free-list PSRAM (~4.4 MB) trong khi giu khoa heap ->
+         * chan moi cap phat hang chuc ms (giat audio dung nhip 60 s) va da
+         * panic that trong tlsf_walk_pool (xem system_info.cc PrintHeapStats). */
         if (++tick >= 60) {
             tick = 0;
-            ESP_LOGI(TAG, "heap: int free=%u block=%u | psram free=%u block=%u",
+            ESP_LOGI(TAG, "heap: int free=%u block=%u | psram total=%u (khong walk)",
                      (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
                      (unsigned)heap_caps_get_largest_free_block(
                          MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
-                     (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM),
-                     (unsigned)heap_caps_get_largest_free_block(
-                         MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+                     (unsigned)heap_caps_get_total_size(MALLOC_CAP_SPIRAM));
         }
     }
 }

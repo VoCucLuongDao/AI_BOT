@@ -16,7 +16,9 @@ public:
     static std::string GetUserAgent();
     static esp_err_t PrintTaskCpuUsage(TickType_t xTicksToWait);
     static void PrintTaskList();
-    static void PrintHeapStats();
+    /* include_psram=true: do ca pool PSRAM (1 lan luc boot).
+     * false (mac dinh): CHI internal - xem giai thich trong system_info.cc. */
+    static void PrintHeapStats(bool include_psram = false);
 };
 
 #endif // _SYSTEM_INFO_H_

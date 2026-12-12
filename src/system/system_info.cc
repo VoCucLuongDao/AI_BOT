@@ -145,7 +145,7 @@ void SystemInfo::PrintTaskList() {
     ESP_LOGI(TAG, "Task list: \n%s", buffer);
 }
 
-void SystemInfo::PrintHeapStats() {
+void SystemInfo::PrintHeapStats(bool include_psram) {
     const unsigned free_sram = heap_caps_get_free_size(MALLOC_CAP_INTERNAL);
     const unsigned min_free_sram = heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL);
     /* largest = khoi contiguous lon nhat con lai trong internal RAM; day moi
@@ -153,10 +153,30 @@ void SystemInfo::PrintHeapStats() {
      * lien tuc). Chi bao free ma bo qua largest tung lam kho hieu loi
      * "Send failed: errno=12" du free van con ~80 KB. */
     const unsigned largest_sram = heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL);
-    const unsigned psram_free = heap_caps_get_free_size(MALLOC_CAP_SPIRAM);
-    const unsigned psram_largest = heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM);
-    ESP_LOGI(TAG, "free sram: %u largest: %u minimal sram: %u | psram free: %u largest: %u",
-             free_sram, largest_sram, min_free_sram, psram_free, psram_largest);
+    /* PSRAM: chi do khi duoc yeu cau (1 lan luc boot).
+     *
+     * heap_caps_get_free_size()/get_largest_free_block() KHONG phai phep doc
+     * counter: multi_heap_get_info_impl() goi tlsf_walk_pool() tren TOAN BO
+     * pool PSRAM (~4.4 MB free-list) trong khi GIU KHOA heap. Tren board nay do
+     * la phep duyet nguy hiem:
+     *  - panic that: log 12/2026 "Guru Meditation ... LoadProhibited,
+     *    EXCVADDR 0xeee55a94" dung trong tlsf_walk_pool (tlsf.c:212) goi tu
+     *    chinh ham nay (in ra "free sram: ... psram free: ... largest:");
+     *    block size doc ra rac -> block_next() nhay ra ngoai pool;
+     *  - moi lan duyet chan MOI cap phat PSRAM (player nhac, lwIP, vector)
+     *    hang chuc ms -> nhac/radio giat dung nhip 10 s.
+     * Vi vay: 10 s/lan CHI internal; PSRAM in 1 lan tu application.cc luc boot
+     * (include_psram=true) khi chua co task audio nao cap phat. */
+    if (include_psram) {
+        ESP_LOGI(TAG,
+                 "free sram: %u largest: %u minimal sram: %u | psram free: %u largest: %u",
+                 free_sram, largest_sram, min_free_sram,
+                 (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM),
+                 (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM));
+    } else {
+        ESP_LOGI(TAG, "free sram: %u largest: %u minimal sram: %u",
+                 free_sram, largest_sram, min_free_sram);
+    }
     /* Debug: phat hien som cho heap bi ghi de (in dia chi block corrupt).
      *
      * TUYET DOI khong dung heap_caps_check_integrity_all() o day: no duyet ca

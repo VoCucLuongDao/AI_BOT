@@ -776,7 +776,9 @@ void Application::StartAiServer() {
     bool protocol_started = protocol_->Start();
     ai_server_ready_ = protocol_started;
 
-    SystemInfo::PrintHeapStats();
+    /* true = do ca PSRAM mot lan luc boot (truoc khi task audio cap phat);
+     * vong lap 10 s o MainEventLoop chi do internal (xem system_info.cc). */
+    SystemInfo::PrintHeapStats(true);
     SetDeviceState(kDeviceStateIdle);
 
     has_server_time_ = ota.HasServerTime();

@@ -109,17 +109,42 @@ void CopyText(char* dst, size_t len, const char* src) {
     }
 }
 
+/* Gui tron 1 record (control/status packet).
+ *
+ * EAGAIN = cua so TCP day TAM THOI (WROOM dang ban encode A2DP/BT, hoac vua
+ * mat song -> phia S3 con retransmit). Truoc day EAGAIN -> false -> caller
+ * dong socket ngay ("Socket chet, da dong") du link con song, WROOM phai
+ * reconnect + suspend/resume A2DP -> im tieng 8-10 s. Log 12/2026:
+ * "W BtLink: send() failed: errno=11" ngay sau lenh 'disconnect', roi
+ * "Socket chet, da dong (type=10)" va S3 mat link ~70 s.
+ * => MSG_DONTWAIT + thu lai toi 10 x 10 ms (100 ms) truoc khi ket luan chet;
+ * khong bao gio block vo han (socket khong co SO_SNDTIMEO).
+ * Partial send: gui not phan con lai (framing fixed-record cua WROOM doi hoi
+ * du record, khong duoc bo giua). */
 bool SendAll(int socket, const void* data, size_t len) {
     const auto* bytes = static_cast<const uint8_t*>(data);
     size_t sent = 0;
+    int full_streak = 0;
     while (sent < len) {
-        int ret = send(socket, bytes + sent, len - sent, 0);
-        if (ret <= 0) {
-            ESP_LOGW(TAG, "send() failed: errno=%d (%s)", errno,
-                     ret < 0 ? strerror(errno) : "closed");
-            return false;
+        const int ret = send(socket, bytes + sent, len - sent, MSG_DONTWAIT);
+        if (ret > 0) {
+            sent += static_cast<size_t>(ret);
+            full_streak = 0;
+            continue;
         }
-        sent += static_cast<size_t>(ret);
+        if (ret < 0 && (errno == EAGAIN || errno == EWOULDBLOCK) &&
+            full_streak < 10) {
+            ++full_streak;
+            vTaskDelay(pdMS_TO_TICKS(10));
+            continue;
+        }
+        ESP_LOGW(TAG, "send() failed: errno=%d (%s) sau %u/%u byte", errno,
+                 ret < 0 ? (errno == EAGAIN || errno == EWOULDBLOCK
+                                ? "EAGAIN - cua so TCP day"
+                                : strerror(errno))
+                         : "closed",
+                 static_cast<unsigned>(sent), static_cast<unsigned>(len));
+        return false;
     }
     return true;
 }
