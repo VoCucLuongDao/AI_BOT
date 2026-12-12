@@ -71,6 +71,10 @@ int g_udp_socket = -1;                 /* UDP send OPUS_DATA toi WROOM */
 sockaddr_in g_udp_peer{};              /* IP WROOM (tu TCP peer) + port co dinh */
 volatile bool g_udp_ready;
 std::atomic<uint16_t> g_udp_seq{0};    /* seq 16-bit cho datagram OPUS_DATA */
+/* Datagram OPUS_DATA bi bo (TX queue day / lwIP het pbuf). In trong dong
+ * "pcm 5s" cua S3PcmStreamer de phan biet mat goi do S3 gui loi hay do
+ * song WiFi (WROOM dem "mat" theo seq). */
+std::atomic<uint32_t> g_udp_drops{0};
 char g_pending_command[BT_LINK_TEXT_LEN];
 int64_t g_pending_us;
 int64_t g_pending_timeout_us;
@@ -449,6 +453,14 @@ void BtLinkServerTask(void*) {
          * BT_LINK_UDP_PORT. Socket tao luoi 1 lan, dung lai moi ket noi. */
         if (g_udp_socket < 0) {
             g_udp_socket = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+            /* Buffer gui lon hon (lwIP mac dinh ~5.7 KB): mot dot coex lam
+             * WiFi nghen 50-100 ms van du cho ~5 frame 20 ms thay vi bo
+             * ngay (log "OPUS_DATA UDP drop"). Khong dung cho TCP. */
+            if (g_udp_socket >= 0) {
+                int sndbuf = 8 * 1024;
+                setsockopt(g_udp_socket, SOL_SOCKET, SO_SNDBUF, &sndbuf,
+                           sizeof(sndbuf));
+            }
         }
         sockaddr_in udp_peer{};
         socklen_t udp_peer_len = sizeof(udp_peer);
@@ -667,7 +679,6 @@ bool BtLink::SendPcmPacket(uint8_t type, const void* data, size_t length) {
         datagram[1] = static_cast<uint8_t>((seq >> 8) & 0xFF);
         std::memcpy(datagram + BT_LINK_UDP_SEQ_LEN, data, length);
         const int total = static_cast<int>(length) + BT_LINK_UDP_SEQ_LEN;
-        static int s_udp_drops = 0;
         const int uret = sendto(g_udp_socket, datagram, total, MSG_DONTWAIT,
                                  reinterpret_cast<const sockaddr*>(&g_udp_peer),
                                  sizeof(g_udp_peer));
@@ -677,10 +688,13 @@ bool BtLink::SendPcmPacket(uint8_t type, const void* data, size_t length) {
         if (uret < 0 && (errno == EAGAIN || errno == EWOULDBLOCK ||
                          errno == ENOMEM)) {
             /* ENOMEM (12) = lwIP het pbuf, khong the cap datagram ngay lap tuc:
-             * bo frame, stream tiep tuc (mat 1 frame 20ms tot hon stall/nhieng). */
-            if (++s_udp_drops % 100 == 1) {
-                ESP_LOGW(TAG, "OPUS_DATA UDP drop: tx queue day/bo nho (%d)",
-                         s_udp_drops);
+             * bo frame, stream tiep tuc (mat 1 frame 20ms tot hon stall/nhieng).
+             * Dem lai de doi chieu voi "mat" ben WROOM (xem PcmUdpDropCount). */
+            const uint32_t drops =
+                g_udp_drops.fetch_add(1, std::memory_order_relaxed) + 1;
+            if (drops % 100 == 1) {
+                ESP_LOGW(TAG, "OPUS_DATA UDP drop: tx queue day/bo nho (%u)",
+                         static_cast<unsigned>(drops));
             }
             return true;    /* bo frame, stream tiep tuc */
         }
@@ -796,4 +810,8 @@ std::string BtLink::A2dpName() {
 
 uint32_t BtLink::ConnectionEpoch() {
     return g_conn_epoch;
+}
+
+uint32_t BtLink::PcmUdpDropCount() {
+    return g_udp_drops.load(std::memory_order_relaxed);
 }

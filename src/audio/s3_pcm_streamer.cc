@@ -48,6 +48,10 @@ constexpr size_t   kFifoBytes    = 32 * 1024;  /* ~0.7 s PCM 24k mono (PSRAM) â€
  * tre VINH VIEN (FIFO luon day -> PushPcm block moi lan ghi). 24 KB ~ 0.5 s:
  * du jitter, giam do tre va giam doan audio cu con lai khi doi bai. */
 constexpr size_t   kPcmFifoBytes = 24 * 1024;
+/* Nguong "giu trong" cua FIFO: PushPcm block khi phan con trong < bytes +
+ * 12 KB, tuc FIFO chi giu ~50 % (~0.25 s). Truoc day de day 100 % -> tre
+ * ~0.5 s va producer bi chan tung dot 100+ ms. */
+constexpr size_t   kPcmFifoHighWaterFree = 12 * 1024;
 
 /* Stack task phai chua opus_encode (CELT fixed-point, alloca ~20-25 KB
  * o 24 kHz mono). Uu tien PSRAM stack de tiet kiem internal RAM:
@@ -1058,12 +1062,16 @@ void RunPcmStream() {
         }
         const int64_t now_us = esp_timer_get_time();
         if (now_us - diag_last_us >= 5000000) {
+            /* udp drop: so datagram S3 khong gui duoc (TX queue/lwIP het
+             * bo nho). So voi "mat" trong dong "[wroom] opus:" cua WROOM:
+             * drop thap + mat cao = mat tren song WiFi, khong phai S3. */
             ESP_LOGI(TAG,
                      "pcm 5s: %llu goi, enc max %lld ms, cho FIFO max %lld ms, "
-                     "FIFO %u/%u B, stack HWM %u B, int free %u/%u",
+                     "FIFO %u/%u B, udp drop %u, stack HWM %u B, int free %u/%u",
                      (unsigned long long)diag_packets, (long long)(enc_max_us / 1000),
                      (long long)(s_pcm_wait_max_us / 1000),
                      (unsigned)s_pcm_fifo.len, (unsigned)s_pcm_fifo.cap,
+                     (unsigned)BtLink::PcmUdpDropCount(),
                      (unsigned)uxTaskGetStackHighWaterMark(nullptr),
                      (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
                      (unsigned)heap_caps_get_largest_free_block(
@@ -1292,8 +1300,14 @@ bool S3PcmStreamer::PushPcm(const int16_t* data, int samples,
      * (s_active=false), bi lenh stop, hoac voice AI lay quyen PCM; chan an
      * toan 5 s de khong bao gio treo player vinh vien. */
     const size_t bytes = static_cast<size_t>(n) * sizeof(int16_t);
+    /* Giu FIFO o ~50 % (khong phai luon day 100 %): du de hap thu jitter
+     * cua HTTP/decoder, nhung khong tich ~0.5 s tre vo ich. FIFO day 100 %
+     * lam producer bi chan lau (log "cho FIFO max 141 ms") va moi khi
+     * player doc duoc mot cum lon thi lai xa ra mot burst PCM ve encoder,
+     * trong khi WROOM chi can dung 50 goi/s deu. */
+    const size_t keep_free = bytes + kPcmFifoHighWaterFree;
     const int64_t wait_t0 = esp_timer_get_time();
-    while (s_pcm_fifo.Free() < bytes && s_active && !s_stop_requested) {
+    while (s_pcm_fifo.Free() < keep_free && s_active && !s_stop_requested) {
         if (esp_timer_get_time() - wait_t0 > kPcmPushWaitMaxUs) {
             break;
         }

@@ -32,4 +32,9 @@ public:
     /* Dem so lan WROOM TCP connect thanh cong; codec dung de biet phien
      * nao can gui lai OPUS_START. */
     static uint32_t ConnectionEpoch();
+    /* Chan doan: so datagram OPUS_DATA bi bo vi TX queue/lwIP het bo nho
+     * (EAGAIN/ENOMEM) va so datagram da gui thanh cong. WROOM dem so goi
+     * thieu theo seq -> so sanh hai con so nay de biet mat goi o phia S3
+     * (gui loi) hay phia khong trung (song WiFi). */
+    static uint32_t PcmUdpDropCount();
 };
