@@ -91,6 +91,21 @@ void Esp32Radio::InitializeRadioStations()
     radio_stations_["HANOI90"]          = RadioStation("Hà Nội FM 90 - Âm nhạc",       "http://14.162.146.90:8000/HANOI90", "Âm nhạc - giải trí Hà Nội (MP3 320k)",      "Music/Entertainment",  3.6f);
     radio_stations_["HANOI96"]          = RadioStation("Hà Nội FM 96 - Âm nhạc",       "http://222.252.21.96:8000/HANOI96", "Âm nhạc - giải trí Hà Nội (MP3 320k)",      "Music/Entertainment",  3.6f);
 
+    /* === Nguon Viet khac da kiem chung 12/12/2026 (plain HTTP, khong HLS) ===
+     * Do lai bang curl tu PC: RFI 64k (MP3), RE-PLAY NEWS 128k (MP3, ban tin
+     * lap 5 phut), Ha Noi Community 160k (MP3), KALI SAIGON 32k (AAC+/HE-AAC).
+     * Tat ca tra 200/206 + Content-Type audio/mpeg|audio/aacp.
+     *
+     * KALI_SAIGON la nguon NHAC nhe nhat (32 kbps) -> dung thay cho VOV3
+     * (nhac & giai tri, chi con HLS). HANOI90/96 la 320 kbps = 40 KB/s,
+     * trong khi S3 do duoc chi nhan ~26 KB/s khi vua keo HTTP (STA) vua
+     * day Opus len WROOM (SoftAP): WROOM thieu goi -> PLC/ringday -> tieng
+     * re, roi server cat ket noi -> im han. */
+    radio_stations_["KALI_SAIGON"]      = RadioStation("KALI SAIGON - Nhạc Việt",        "http://ice5.securenetsystems.net:80/KALI", "Nhạc Việt hải ngoại (AAC+ 32k)", "Music",                4.2f);
+    radio_stations_["RFI_VN"]           = RadioStation("RFI Tiếng Việt - Tin tức",      "http://rfienvietnamien64k.ice.infomaniak.ch/rfienvietnamien-64.mp3", "Tin tức quốc tế tiếng Việt (MP3 64k)", "News/Talk", 4.0f);
+    radio_stations_["REPLAY_NEWS"]      = RadioStation("Tin nhanh 5 phút (tiếng Việt)",  "http://replaynewsve.ice.infomaniak.ch/replaynewsve-128.mp3", "Bản tin lặp mỗi 5 phút (MP3 128k)", "News/Talk", 4.0f);
+    radio_stations_["HANOI_COMMUNITY"]  = RadioStation("Hà Nội Community Radio",         "http://ha-noi-community-radio.radiocult.fm/stream", "Âm nhạc - trò chuyện Hà Nội (MP3 160k)", "Music/Entertainment", 3.6f);
+
     /* === VOV English === */
     radio_stations_["VOV5_ENGLISH"]     = RadioStation("VOV 5 – English 24/7",          "https://stream.vovmedia.vn/vov247",      "Kênh tiếng Anh quốc tế",                   "International",        4.0f);
 
@@ -117,6 +132,13 @@ AudioDecoderType Esp32Radio::GuessDecoderType(const std::string& url) const
      * truoc khi roi vao default AAC. */
     if (lower.find("hanoi90") != std::string::npos ||
         lower.find("hanoi96") != std::string::npos) {
+        return AudioDecoderType::MP3;
+    }
+
+    /* Ha Noi Community Radio (radiocult.fm): icecast tra audio/mpeg 160k,
+     * URL khong co duoi .mp3 -> phai nhan rieng, neu khong se chon AAC va
+     * decoder mo that bai. */
+    if (lower.find("radiocult.fm") != std::string::npos) {
         return AudioDecoderType::MP3;
     }
 

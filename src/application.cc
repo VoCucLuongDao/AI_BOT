@@ -928,8 +928,18 @@ void Application::DispatchStreamCommand(const std::string& command) {
         } else if (upper.find("HANOI96") != std::string::npos) {
             station = "HANOI96";
         } else if (upper.find("VOV3") != std::string::npos) {
-            /* VOV3 = nhac & giai tri (HLS-only) -> dai nhac Ha Noi. */
-            station = "HANOI90";
+            /* VOV3 = nhac & giai tri (chi con HLS) -> KALI SAIGON (nhac Viet,
+             * AAC+ 32 kbps). KHONG dung HANOI90: 320 kbps = 40 KB/s, S3 chi
+             * nhan duoc ~26 KB/s khi vua keo HTTP vua day Opus len WROOM ->
+             * mat goi/PLC (tieng re) roi server cat ket noi (im han). */
+            station = "KALI_SAIGON";
+        } else if (upper.find("KALI") != std::string::npos) {
+            station = "KALI_SAIGON";
+        } else if (upper.find("REPLAY") != std::string::npos ||
+                   upper.find("TINNHANH") != std::string::npos) {
+            station = "REPLAY_NEWS";
+        } else if (upper.find("RFI") != std::string::npos) {
+            station = "RFI_VN";
         }
         if (upper != station) {
             ESP_LOGW(TAG, "STREAM:NEWS '%s' -> phat dai '%s' (kenh goc khong phat duoc)",

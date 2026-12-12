@@ -87,6 +87,34 @@ HANOI96  http://222.252.21.96:8000/HANOI96   (Hà Nội FM 96 - Âm nhạc)
   (phải ký request, cookie, geo VN; các repo reverse-engineer đều dễ chết) và
   các kênh nhạc Zing (Zing Bolero, CHẠM RADIO, XONE FM) chỉ phát HLS.
 
+### 2.2. Nguồn nhẹ thay cho VOV3 (12/2026) — 320 kbps KHÔNG đủ băng thông
+
+Log S3 12/2026 (`STREAM:NEWS VOV3` → `HANOI90`) cho thấy 320 kbps **không**
+phát nổi khi máy vừa kéo HTTP (STA) vừa đẩy Opus lên WROOM (SoftAP): đo được
+~26 KB/s trong khi 320 kbps cần 40 KB/s → `ringday`/`mat`/`plc` tăng (tiếng
+rè), rồi Icecast cắt client chậm → `HTTP stream ended` → im.
+
+Vì vậy `DispatchStreamCommand()` map `VOV3` sang **`KALI_SAIGON`** (AAC+/HE-AAC
+32 kbps) và thêm các nguồn Việt đã đo lại bằng `curl` (12/12/2026, đều trả
+`200/206`, `audio/mpeg|audio/aacp`, plain HTTP):
+
+```text
+KALI_SAIGON  http://ice5.securenetsystems.net:80/KALI                     (AAC+ 32k, nhạc Việt)
+RFI_VN       http://rfienvietnamien64k.ice.infomaniak.ch/rfienvietnamien-64.mp3   (MP3 64k)
+REPLAY_NEWS  http://replaynewsve.ice.infomaniak.ch/replaynewsve-128.mp3   (MP3 128k, bản tin 5')
+HANOI_COMMUNITY http://ha-noi-community-radio.radiocult.fm/stream         (MP3 160k)
+```
+
+`GuessDecoderType()` nhận `radiocult.fm` là MP3 (URL không có đuôi `.mp3`).
+
+### 2.3. Đài trực tuyến tự nối lại
+
+`SourceDataLoop()` trước đây coi EOF (`Read()==0`) là **hết bài** → player kết
+thúc (`Radio playback finished`) và im vĩnh viễn. Giờ `AudioStreamPlayer::
+IsLiveStream()` (radio override `true`) quyết định: đài trực tuyến thì nối lại
+mãi (1,5 s → 3 s → 5 s), file nhạc (Deezer/`/stream_pcm`) vẫn kết thúc bình
+thường khi hết dữ liệu.
+
 
 ## 3. VOV3 / VOV5 / VOV GT / VOV4: chỉ còn HLS
 

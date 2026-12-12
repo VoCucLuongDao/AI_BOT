@@ -245,6 +245,14 @@ protected:
     /** Called when playback finishes (naturally or stopped). */
     virtual bool OnPlaybackFinishedAndContinue() { return false; }
 
+    /**
+     * true = dai TRUC TUYEN (radio). Server dong ket noi la chuyen binh
+     * thuong (Icecast cat client cham, het segment) -> SourceDataLoop noi
+     * lai thay vi ket thuc phat. File nhac (Deezer 30 s, /stream_pcm) phai
+     * de false: doc het du lieu la xong bai.
+     */
+    virtual bool IsLiveStream() const { return false; }
+
     /** Called once when FFT display canvas is ready. */
     virtual void OnDisplayReady() {}
 

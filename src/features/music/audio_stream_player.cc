@@ -388,16 +388,35 @@ void AudioStreamPlayer::SourceDataLoop(const std::string& source)
         int n = http->Read(buf, AUDIO_HTTP_CHUNK_SIZE);
 
         if (n <= 0) {
-            if (n == 0 && reconnects == 0) {
+            /* FIX 12/2026: dai truc tuyen bi server dong ket noi la chuyen
+             * BINH THUONG (Icecast cat client doc cham / het segment). Truoc
+             * day EOF (n==0) lam break -> player ket thuc -> im VINH VIEN
+             * (log: "HTTP stream ended after 620200 bytes" roi
+             * "Radio playback finished"). Dai truc tuyen: noi lai mai,
+             * gian cach tang dan. File nhac giu nguyen hanh vi cu. */
+            const bool live = IsLiveStream();
+            if (!live && n == 0 && reconnects == 0) {
                 ESP_LOGI(TAG, "HTTP stream ended after %zu bytes", total);
                 break;
             }
             reconnects++;
-            ESP_LOGW(TAG, "Read failed (%d), reconnect %d/%d",
-                     n, reconnects, AUDIO_MAX_RECONNECT);
-            if (reconnects > AUDIO_MAX_RECONNECT) break;
+            int delay_ms = AUDIO_RECONNECT_DELAY_MS;
+            if (live) {
+                delay_ms = (reconnects <= 4) ? AUDIO_RECONNECT_DELAY_MS
+                           : ((reconnects <= 20) ? 3000 : 5000);
+                if (reconnects == 1 || (reconnects % 10) == 0) {
+                    ESP_LOGW(TAG,
+                             "Dai truc tuyen ngat (read=%d), noi lai lan %d "
+                             "sau %d ms (da nhan %zu byte)",
+                             n, reconnects, delay_ms, total);
+                }
+            } else {
+                ESP_LOGW(TAG, "Read failed (%d), reconnect %d/%d",
+                         n, reconnects, AUDIO_MAX_RECONNECT);
+                if (reconnects > AUDIO_MAX_RECONNECT) break;
+            }
 
-            vTaskDelay(pdMS_TO_TICKS(AUDIO_RECONNECT_DELAY_MS));
+            vTaskDelay(pdMS_TO_TICKS(delay_ms));
             http->Close();
             if (!http->Open("GET", source)) continue;
             OnPrepareHttp(http.get());

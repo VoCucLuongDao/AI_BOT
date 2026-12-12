@@ -79,6 +79,9 @@ protected:
     void OnStreamInfoReady(int sample_rate, int bits_per_sample, int channels, int bitrate, int frame_size) override;
     void OnDisplayReady() override;
     bool OnPlaybackFinishedAndContinue() override;
+    /* Radio = dai truc tuyen: server dong ket noi thi noi lai, khong ket
+     * thuc phat (xem AudioStreamPlayer::SourceDataLoop). */
+    bool IsLiveStream() const override { return true; }
 
 private:
     void InitializeRadioStations();
