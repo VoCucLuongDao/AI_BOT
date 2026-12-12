@@ -596,16 +596,79 @@ void AudioStreamPlayer::OutputPcmFrame(int16_t* pcm_in, int total_samples,
         mono_count = spc;
     }
 
-    /* Volume amplification */
+    /* Volume amplification + chong clip.
+     *
+     * volume_factor_ cua dai (3.6-4.5x, xem radio_stations_) truoc day nhan
+     * thang roi bao hoa o INT16: nhac da nen to dinh (KALI, MP3 320k) bi
+     * clip 4-5 % so mau -> nghe RE. Nay giu nguyen do lon trung binh nhung
+     * khi dinh vuot tran thi ha gain VUA DU (attack tuc thi), roi nha lai
+     * tu tu ~5 %/frame (~1 s) de khong bi "tho" tung frame 20 ms. */
+    /* Reserve buffer cho gain (dung lai, khong cap phat moi frame) */
     if (amp_scratch_.size() < static_cast<size_t>(mono_count)) {
         amp_scratch_.resize(mono_count);
     }
+    int32_t peak = 0;
+    for (int i = 0; i < mono_count; ++i) {
+        const int32_t a = mono_pcm[i] < 0 ? -mono_pcm[i] : mono_pcm[i];
+        if (a > peak) peak = a;
+    }
+    constexpr float kMaxSample = 32700.0f;
+    if (peak == 0) {
+        /* Frame im lang: khong doi gain (tranh ramping khi chua co tin hieu) */
+        if (gain_now_ <= 0.0f) gain_now_ = volume_factor_;
+    } else {
+        float target = volume_factor_;
+        const float need = kMaxSample / static_cast<float>(peak);
+        if (need < target) target = need;
+        if (gain_now_ <= 0.0f || target < gain_now_) {
+            gain_now_ = target;                    /* frame dau / ha ngay */
+        } else {
+            gain_now_ += (target - gain_now_) * 0.05f;   /* nha cham ~1 s */
+        }
+    }
+    if (gain_now_ < 0.01f) gain_now_ = 0.01f;
+
     int16_t* amp_pcm = amp_scratch_.data();
     for (int i = 0; i < mono_count; ++i) {
-        int32_t s = (int32_t)(mono_pcm[i] * volume_factor_);
+        int32_t s = (int32_t)(mono_pcm[i] * gain_now_);
         if (s > INT16_MAX)      s = INT16_MAX;
         else if (s < INT16_MIN) s = INT16_MIN;
         amp_pcm[i] = (int16_t)s;
+    }
+
+    /* Chan doan muc tin hieu (chi doc, khong doi xu ly): 5 s/lan in gain
+     * thuc + peak/rms. Doc: gain ~ vol = khong phai ha; gain << vol = dang
+     * chong clip (nguon qua to); rms ~0 = im tieng (nguon/decoder). */
+    static int64_t s_diag_us;
+    static uint32_t s_diag_samples, s_diag_clip;
+    static float s_diag_peak, s_diag_sq;
+    {
+        s_diag_peak = s_diag_peak > static_cast<float>(peak) ? s_diag_peak
+                                                            : static_cast<float>(peak);
+        s_diag_samples += static_cast<uint32_t>(mono_count);
+        for (int i = 0; i < mono_count; ++i) {
+            const int32_t s = amp_pcm[i];
+            s_diag_sq += static_cast<float>(s) * static_cast<float>(s);
+            if (s == INT16_MAX || s == INT16_MIN) ++s_diag_clip;
+        }
+        const int64_t now_us = esp_timer_get_time();
+        if (now_us - s_diag_us >= 5LL * 1000 * 1000) {
+            s_diag_us = now_us;
+            const float inv = s_diag_samples > 0
+                ? 1.0f / static_cast<float>(s_diag_samples) : 0.0f;
+            ESP_LOGI(TAG, "Level: gain %.2f (vol %.2f) in peak %.0f | "
+                          "out rms %.0f clip %lu/%lu",
+                     static_cast<double>(gain_now_),
+                     static_cast<double>(volume_factor_),
+                     static_cast<double>(s_diag_peak),
+                     static_cast<double>(std::sqrt(s_diag_sq * inv)),
+                     (unsigned long)s_diag_clip,
+                     (unsigned long)s_diag_samples);
+            s_diag_samples = 0;
+            s_diag_clip    = 0;
+            s_diag_peak    = 0.0f;
+            s_diag_sq      = 0.0f;
+        }
     }
 
     /* Notify FFT callback (handled externally by Application) */

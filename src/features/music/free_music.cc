@@ -88,7 +88,15 @@ bool Search(const std::string& query, Track& out) {
     out = Track{};
 
     const std::string q = query.empty() ? std::string(kAnyQueries[0]) : query;
-    const std::string url = "https://api.deezer.com/search?q=" + UrlEncode(q) +
+    /* PLAIN HTTP (cong 80) - da kiem tra 12/12/2026: api.deezer.com tra
+     * 200 + JSON y nguyen qua http, va preview cung la
+     * `http://cdnt-preview.dzcdn.net/...mp3`. Truoc day dung https:
+     * EspSsl dung `esp_tls_conn_new_sync()` KHONG co timeout, nen khi bat
+     * tay TLS voi Deezer bi treo thi task goi (Application!) treo VINH
+     * VIEN - log 12/2026: "FreeMusic: Deezer search" roi khong con dong
+     * Application/Display nao nua, thiet bi chet lang. Http thuong: khong
+     * TLS, khong ton ~20 KB internal RAM, nhanh hon. */
+    const std::string url = "http://api.deezer.com/search?q=" + UrlEncode(q) +
                             "&limit=" + std::to_string(kResultLimit);
     ESP_LOGI(TAG, "Deezer search: '%s'", q.c_str());
 
@@ -98,12 +106,12 @@ bool Search(const std::string& query, Track& out) {
         ESP_LOGE(TAG, "CreateHttp failed");
         return false;
     }
-    http->SetTimeout(15000);
+    http->SetTimeout(8000);
     http->SetHeader("User-Agent", "ESP32-Music-Player/1.0");
     http->SetHeader("Accept", "application/json");
 
     if (!http->Open("GET", url)) {
-        ESP_LOGE(TAG, "Khong ket noi duoc api.deezer.com");
+        ESP_LOGE(TAG, "Khong ket noi duoc api.deezer.com (http)");
         return false;
     }
     const int status = http->GetStatusCode();
@@ -146,6 +154,15 @@ bool Search(const std::string& query, Track& out) {
         Track t;
         if (!JsonString(cJSON_GetObjectItem(item, "preview"), t.url)) {
             continue;  // bai khong co preview (khong phat duoc)
+        }
+        /* Preview co the tra ve https://cdnt-preview.dzcdn.net/... -
+         * doi sang http cho cung ly do voi URL search (TLS cua EspSsl
+         * khong co timeout, va http da kiem tra la 200 audio/mpeg). */
+        if (t.url.rfind("https://", 0) == 0) {
+            t.url.replace(0, 8, "http://");
+        }
+        if (t.url.rfind("http://", 0) != 0) {
+            continue;
         }
         JsonString(cJSON_GetObjectItem(item, "title"), t.title);
         JsonString(cJSON_GetObjectItem(item, "artist"), t.artist);

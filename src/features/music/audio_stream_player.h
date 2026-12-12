@@ -315,6 +315,9 @@ private:
     std::atomic<DisplayMode> display_mode_;
     std::atomic<AudioPlayerState> player_state_{AudioPlayerState::Idle};
     float volume_factor_;
+    /* Gain thuc te dang dung (co giam khi dinh vuot tran). 0 = chua dat
+     * (frame dau se lay dung volume_factor_). Xem OutputPcmFrame(). */
+    float gain_now_ = 0.0f;
 
     /* ---- Audio codec (direct output) ---- */
     AudioCodec* audio_codec_ = nullptr;
