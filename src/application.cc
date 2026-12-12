@@ -631,6 +631,28 @@ void Application::StartAiServer() {
             } else if (strcmp(state->valuestring, "stop") == 0) {
                 Schedule([this]() {
                     text_query_pending_ = false;
+                    /* AI vua gui tag [STREAM:...] trong cau tra loi: phat
+                     * noi dung do ngay khi TTS doc xong (phat som hon se
+                     * cat ngang cau noi) va dong phien thoai lai. */
+                    if (!pending_stream_command_.empty()) {
+                        std::string command;
+                        command.swap(pending_stream_command_);
+                        text_query_active_ = false;
+                        /* Luot bi ngat (nguoi dung noi xen / bam nut) thi
+                         * khong phat nua — tranh tu mo radio sau khi bi cat. */
+                        if (aborted_) {
+                            ESP_LOGW(TAG, "STREAM tag '%s' bo qua (luot bi ngat)", command.c_str());
+                        } else {
+                            if (device_state_ == kDeviceStateSpeaking) {
+                                if (protocol_ && protocol_->IsAudioChannelOpened()) {
+                                    protocol_->SendStopListening();
+                                }
+                                SetDeviceState(kDeviceStateIdle);
+                            }
+                            DispatchStreamCommand(command);
+                            return;
+                        }
+                    }
                     if (text_query_active_) {
                         text_query_active_ = false;
                         if (device_state_ == kDeviceStateSpeaking) {
@@ -652,11 +674,17 @@ void Application::StartAiServer() {
             } else if (strcmp(state->valuestring, "sentence_start") == 0) {
                 auto text = cJSON_GetObjectItem(root, "text");
                 if (cJSON_IsString(text)) {
-                    ESP_LOGI(TAG, "<< %s", text->valuestring);
                     Schedule([this, display, message = std::string(text->valuestring)]() {
-                        display->SetChatMessage("assistant", message.c_str());
+                        /* Cat tag [STREAM:...] khoi text hien thi va gom tag
+                         * bi tach qua nhieu cau TTS (HandleStreamTags). */
+                        std::string shown = HandleStreamTags(message);
+                        ESP_LOGI(TAG, "<< %s", shown.c_str());
+                        if (shown.empty()) {
+                            return;
+                        }
+                        display->SetChatMessage("assistant", shown.c_str());
                         // Keep AI captions visible in the web chat as well.
-                        web_console::AiReply(message);
+                        web_console::AiReply(shown);
                     });
                 }
             }
@@ -767,6 +795,172 @@ void Application::Schedule(std::function<void()> callback) {
         main_tasks_.push_back(std::move(callback));
     }
     xEventGroupSetBits(event_group_, MAIN_EVENT_SCHEDULE);
+}
+
+/* ==================================================================
+ *  [STREAM:...] — tag phat noi dung do AI server gui kem text
+ *
+ * Server khong goi MCP tool cho nhac/tin tuc ma chen tag vao chinh text
+ * cua cau tra loi, vd:
+ *     "Moi ban lang nghe nhe. [STREAM:NEWS:VOV1]"
+ *     "Moi ban thuong thuc. [STREAM:MUSIC:Nhac Viet Nam bat ky]"
+ * Firmware V0.2 khong hieu tag nay -> AI van noi "minh dang ket noi may
+ * chu Viet Nam" nhung khong co tieng nao (log 12/2026).
+ *
+ * Tag co the bi tach qua 2 cau TTS ("[STREAM:NEWS:" roi "DIEMTINNHANH]")
+ * nen phai gom lai o stream_tag_pending_; tag chi duoc phat khi TTS da
+ * doc xong cau cuoi (xem xu ly "tts"/"stop").
+ * ================================================================== */
+
+namespace {
+
+constexpr size_t kMaxPendingTagBytes = 96;
+
+std::string ToUpperAscii(std::string s) {
+    for (auto& c : s) {
+        if (c >= 'a' && c <= 'z') {
+            c = static_cast<char>(c - 'a' + 'A');
+        }
+    }
+    return s;
+}
+
+/* tail = phan text bat dau tu '[' va CHUA co ']' dong lai.
+ * true neu day co the la dau cua mot tag "[STREAM:...". */
+bool IsStreamTagPrefix(const std::string& tail) {
+    if (tail.size() < 2 || tail[0] != '[') {
+        return false;
+    }
+    static const char kMagic[] = "STREAM:";   // khong tinh '[' va ']'
+    const std::string upper = ToUpperAscii(tail.substr(1));
+    const size_t n = upper.size() < sizeof(kMagic) - 1 ? upper.size() : sizeof(kMagic) - 1;
+    return upper.compare(0, n, kMagic, n) == 0;
+}
+
+std::string TrimAscii(const std::string& s) {
+    size_t begin = 0;
+    size_t end = s.size();
+    while (begin < end && (s[begin] == ' ' || s[begin] == '\t' || s[begin] == '\r' || s[begin] == '\n')) {
+        ++begin;
+    }
+    while (end > begin && (s[end - 1] == ' ' || s[end - 1] == '\t' || s[end - 1] == '\r' || s[end - 1] == '\n')) {
+        --end;
+    }
+    return s.substr(begin, end - begin);
+}
+
+}  // namespace
+
+std::string Application::HandleStreamTags(const std::string& text) {
+    std::string work = stream_tag_pending_;
+    stream_tag_pending_.clear();
+    work += text;
+
+    std::string shown;
+    size_t pos = 0;
+    while (pos < work.size()) {
+        const size_t open = work.find('[', pos);
+        if (open == std::string::npos) {
+            shown.append(work, pos, std::string::npos);
+            break;
+        }
+        shown.append(work, pos, open - pos);
+
+        const size_t close = work.find(']', open + 1);
+        if (close == std::string::npos) {
+            const std::string tail = work.substr(open);
+            if (IsStreamTagPrefix(tail) && tail.size() <= kMaxPendingTagBytes) {
+                /* Tag con dang do -> giu lai cho cau sau, khong hien thi. */
+                stream_tag_pending_ = tail;
+            } else {
+                /* Khong phai tag (hoac tag hong/qua dai) -> text thuong. */
+                shown += tail;
+            }
+            break;
+        }
+
+        const std::string tag = work.substr(open, close - open + 1);
+        if (ToUpperAscii(tag).rfind("[STREAM:", 0) == 0) {
+            /* Bo "[STREAM:" o dau va "]" o cuoi. */
+            QueueStreamCommand(tag.substr(8, tag.size() - 9));
+        } else {
+            shown += tag;
+        }
+        pos = close + 1;
+    }
+    return shown;
+}
+
+void Application::QueueStreamCommand(const std::string& command) {
+    const std::string trimmed = TrimAscii(command);
+    if (trimmed.empty()) {
+        return;
+    }
+    pending_stream_command_ = trimmed;
+    ESP_LOGI(TAG, "STREAM tag: '%s' (phat sau khi TTS doc xong)", trimmed.c_str());
+    web_console::Notify("STREAM: " + trimmed);
+}
+
+void Application::DispatchStreamCommand(const std::string& command) {
+    const size_t sep = command.find(':');
+    const std::string kind = ToUpperAscii(
+        TrimAscii(sep == std::string::npos ? command : command.substr(0, sep)));
+    const std::string value = TrimAscii(
+        sep == std::string::npos ? std::string() : command.substr(sep + 1));
+
+    ESP_LOGI(TAG, "DispatchStream: kind='%s' value='%s'", kind.c_str(), value.c_str());
+
+    if (kind == "NEWS" || kind == "RADIO" || kind == "LIVE") {
+        /* Chi VOV1 (8001), VOV2 (8003), VOV Mekong (8059) va Ha Noi FM
+         * 90/96 con phat duoc; VOV3/VOV5/VOV GT/VOV4 chi con HLS nen
+         * khong phat duoc -> map ve kenh song gan nhat (xem docs/RADIO.md). */
+        const std::string upper = ToUpperAscii(value);
+        const char* station = "VOV1";     // mac dinh: thoi su / tin tuc
+        if (upper.find("VOV2") != std::string::npos) {
+            station = "VOV2";
+        } else if (upper.find("MEKONG") != std::string::npos) {
+            station = "VOV_MEKONG";
+        } else if (upper.find("HANOI90") != std::string::npos) {
+            station = "HANOI90";
+        } else if (upper.find("HANOI96") != std::string::npos) {
+            station = "HANOI96";
+        } else if (upper.find("VOV3") != std::string::npos) {
+            /* VOV3 = nhac & giai tri (HLS-only) -> dai nhac Ha Noi. */
+            station = "HANOI90";
+        }
+        if (upper != station) {
+            ESP_LOGW(TAG, "STREAM:NEWS '%s' -> phat dai '%s' (kenh goc khong phat duoc)",
+                     value.c_str(), station);
+        }
+        PlayRadio(station);
+        return;
+    }
+
+    if (kind == "MUSIC" || kind == "SONG") {
+        Settings settings("wifi", false);
+        const std::string music_server = settings.GetString("music_url");
+        if (music_server.empty()) {
+            /* Chua cau hinh may chu /stream_pcm -> khong the phat theo ten
+             * bai. Phat dai nhac Ha Noi FM 90 (MP3, plain HTTP) thay the
+             * de cau "phat mot bai nhac" van co nhac. */
+            ESP_LOGW(TAG, "STREAM:MUSIC '%s' nhung chua co music_url -> phat HANOI90", value.c_str());
+            web_console::Notify("Chua co may chu nhac (/stream_pcm) - phat Ha Noi FM 90");
+            PlayRadio("HANOI90");
+            return;
+        }
+        if (!PlayMusic(value)) {
+            ESP_LOGW(TAG, "STREAM:MUSIC '%s' that bai -> phat HANOI90", value.c_str());
+            PlayRadio("HANOI90");
+        }
+        return;
+    }
+
+    if (kind == "STOP" || kind == "PAUSE") {
+        StopAllMedia();
+        return;
+    }
+
+    ESP_LOGW(TAG, "STREAM tag khong ho tro: '%s'", command.c_str());
 }
 
 // The Main Event Loop controls the chat state and websocket connection

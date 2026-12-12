@@ -185,6 +185,32 @@ private:
     TaskHandle_t check_new_version_task_handle_ = nullptr;
     TaskHandle_t main_event_loop_task_handle_ = nullptr;
 
+    /* ------------------------------------------------------------------
+     * Tag dieu khien phat noi dung do AI server gui kem text TTS.
+     *
+     * Server (api.tenclass.net) khong goi MCP tool cho nhac/tin tuc ma
+     * chen tag vao chinh text cua cau tra loi, vd:
+     *     "... [STREAM:NEWS:VOV1]"
+     *     "... [STREAM:MUSIC:Nhac Viet Nam bat ky]"
+     * Firmware V0.2 khong hieu tag nay nen AI van bao "dang ket noi may
+     * chu Viet Nam..." ma khong co tieng nao.
+     *
+     * stream_tag_pending_ : phan tag con dang do (server co the tach tag
+     *                       qua 2 cau TTS: "[STREAM:NEWS:" roi "VOV1]").
+     * pending_stream_command_ : lenh da du, cho TTS doc xong moi phat
+     *                       (phat ngay se cat ngang cau noi).
+     * ------------------------------------------------------------------ */
+    std::string stream_tag_pending_;
+    std::string pending_stream_command_;
+
+    /** Cat tag [STREAM:...] khoi text hien thi, gom tag bi tach qua nhieu
+     *  cau va day lenh vao pending_stream_command_. Tra ve text de hien. */
+    std::string HandleStreamTags(const std::string& text);
+    /** Xep lenh "NEWS:<id>" / "MUSIC:<ten bai>" / "STOP" de phat sau TTS. */
+    void QueueStreamCommand(const std::string& command);
+    /** Thuc thi lenh (goi tren main task, chi khi TTS da doc xong). */
+    void DispatchStreamCommand(const std::string& command);
+
     /**
      * @brief Identifies which media component to exclude from stopping.
      * Used by StopOtherMedia() to skip the component about to play.
