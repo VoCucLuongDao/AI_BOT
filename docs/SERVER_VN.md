@@ -9,7 +9,7 @@ sang server đặt tại Việt Nam bằng cách nào* — không cần nạp l�
 | Nội dung | Đường đi | Cấu hình |
 |---|---|---|
 | Hỏi đáp, **tin tức**, **kể truyện**, TTS | OTA → `mqtt`/`websocket` trong response → server AI (ASR + LLM + TTS + plugin nội dung) | NVS `wifi/ota_url`, mặc định `CONFIG_OTA_URL` = `https://api.tenclass.net/xiaozhi/ota/` (cloud xiaozhi, Trung Quốc) |
-| Nhạc online (`self.music.play_song`) | `GET <music_url>/stream_pcm?song=&artist=` → JSON → stream `audio_url` | NVS `wifi/music_url`, mặc định `DEFAULT_MUSIC_URL` = `http://www.xiaozhishop.xyz:5005` (Trung Quốc) |
+| Nhạc online (`self.music.play_song`, tag `[STREAM:MUSIC:...]`) | (1) `GET <music_url>/stream_pcm?song=&artist=` → JSON → stream `audio_url`; (2) nếu chưa cấu hình `music_url`: **Deezer** `https://api.deezer.com/search?q=` → `preview` MP3 | NVS `wifi/music_url`; để trống = Deezer (mục 3.2). `DEFAULT_MUSIC_URL` = `http://www.xiaozhishop.xyz:5005` đã chết, không dùng nữa |
 | Radio | Bảng `radio_stations_` trong `src/features/music/esp32_radio.cc` | VOV1/VOV2/VOV Mekong + **Hà Nội FM 90/96** — đã là nguồn Việt Nam (xem `docs/RADIO.md`) |
 | Mic test / PCM nội bộ | cục bộ, không qua server | — |
 
@@ -87,6 +87,41 @@ Lưu ý:
 
 Vì vậy: nhạc theo tên bài → cần một server/adapter `/stream_pcm` (mục 3); nghe
 nhạc liên tục → dùng radio Hà Nội/VOV.
+
+### 3.2. Nguồn nhạc MIỄN PHÍ mặc định: Deezer (từ 12/2026)
+
+Từ bản `v03-audio-fix`, khi **chưa** cấu hình `music_url`, câu "phát một bài
+nhạc" **không còn** chuyển sang đài FM nữa. Firmware tự tìm bài trên **Deezer
+public API** (`src/features/music/free_music.cc`):
+
+```text
+GET https://api.deezer.com/search?q=<từ khoá>&limit=5
+-> data[i].preview = https://cdnt-preview.dzcdn.net/...mp3   (MP3 128 kbps)
+```
+
+- Không cần API key, không cần đăng ký, không cần server — chỉ cần WiFi.
+- Tag `[STREAM:MUSIC:Nhac bat ky]` / `"nhạc"` / `"ngẫu nhiên"` ⇒ chọn ngẫu
+  nhiên một chủ đề (`nhac viet hay nhat`, `nhac tre viet nam`, `nhac vang bat
+  hu`, `nhac bolero hay nhat`, `nhac chill viet`, `nhac tru tinh viet nam`) rồi
+  lấy ngẫu nhiên 1 trong 5 kết quả ⇒ mỗi lần hỏi ra một bài khác.
+- `[STREAM:MUSIC:Lạc Trôi]` ⇒ tìm đúng tên bài; không thấy thì vẫn phát một bài
+  bất kỳ (log `khong tim thay ... -> phat bai bat ky`).
+- **Giới hạn: mỗi bài chỉ 30 giây** (API miễn phí của Deezer chỉ trả preview).
+  Trả hết 30 s là hết bài — muốn bài đầy đủ phải dùng `music_url` (mục 3).
+- Đã loại các nguồn khác: `archive.org` và `Audius` trả **302 redirect** sang
+  CDN (HttpClient của esp-ml307 không theo redirect); `Jamendo` cần `client_id`;
+  `Zing/NhacCuaTui` cần `sig` + geo.
+
+Thứ tự ưu tiên trong `Application::PlayMusic()`:
+
+1. `music_url` đã cấu hình **và** `/stream_pcm` trả JSON hợp lệ → phát bài đầy đủ
+   từ server của bạn. (`DEFAULT_MUSIC_URL` = `xiaozhishop.xyz:5005` đã chết nên
+   **không** gọi khi `music_url` để trống — tránh treo 15-30 s.)
+2. Deezer (mục này) — 30 giây/bài.
+
+Log tương ứng: `FreeMusic: Deezer search: ...`, `FreeMusic: Chon: '...'`,
+`PlayMusic: Deezer 30s '... - ...'`, rồi `HTTP connected, status=200` của
+`AudioStreamPlayer`.
 
 
 ## 4. Kiểm tra nhanh

@@ -15,6 +15,7 @@
 #include "wifi_utils.h"
 #include "features/mcp_server_features.h"
 #include "features/music/audio_stream_player.h"
+#include "features/music/free_music.h"
 #include "web/web_console.h"
 #include "web/web_server.h"
 #include <cmath>
@@ -937,20 +938,12 @@ void Application::DispatchStreamCommand(const std::string& command) {
     }
 
     if (kind == "MUSIC" || kind == "SONG") {
-        Settings settings("wifi", false);
-        const std::string music_server = settings.GetString("music_url");
-        if (music_server.empty()) {
-            /* Chua cau hinh may chu /stream_pcm -> khong the phat theo ten
-             * bai. Phat dai nhac Ha Noi FM 90 (MP3, plain HTTP) thay the
-             * de cau "phat mot bai nhac" van co nhac. */
-            ESP_LOGW(TAG, "STREAM:MUSIC '%s' nhung chua co music_url -> phat HANOI90", value.c_str());
-            web_console::Notify("Chua co may chu nhac (/stream_pcm) - phat Ha Noi FM 90");
-            PlayRadio("HANOI90");
-            return;
-        }
+        /* Khong bao gio chuyen sang dai FM khi nguoi dung xin mot BAI NHAC.
+         * PlayMusic() tu chon nguon: server nhac rieng (/stream_pcm) neu da
+         * cau hinh, khong thi tim tren nguon nhac mien phi (Deezer). */
         if (!PlayMusic(value)) {
-            ESP_LOGW(TAG, "STREAM:MUSIC '%s' that bai -> phat HANOI90", value.c_str());
-            PlayRadio("HANOI90");
+            ESP_LOGW(TAG, "STREAM:MUSIC '%s' that bai", value.c_str());
+            web_console::Notify("Khong phat duoc nhac: kiem tra ket noi WiFi roi thu lai");
         }
         return;
     }
@@ -1645,13 +1638,40 @@ bool Application::PlayMusic(const std::string& song_name, const std::string& art
     EnsureIdleForMedia();
 
     ESP_LOGI(TAG, "PlayMusic: song='%s' artist='%s'", song_name.c_str(), artist_name.c_str());
-    if (!music_->Download(song_name, artist_name)) {
-        ESP_LOGE(TAG, "PlayMusic: failed to get music resource");
-        return false;
+
+    /* 1) Server nhac rieng (/stream_pcm) — CHI khi nguoi dung da cau hinh.
+     * Mac dinh DEFAULT_MUSIC_URL (xiaozhishop.xyz:5005) da chet tu 12/2026
+     * (timeout), nen khong goi de khoi treo 15-30 s truoc khi phat. */
+    Settings settings("wifi", false);
+    if (!settings.GetString("music_url").empty() &&
+        music_->Download(song_name, artist_name)) {
+        ESP_LOGI(TAG, "PlayMusic: server nhac -> %s", music_->GetDownloadResult().c_str());
+        return true;
     }
-    auto result = music_->GetDownloadResult();
-    ESP_LOGI(TAG, "PlayMusic: result=%s", result.c_str());
-    return true;
+
+    /* 2) Nguon nhac mien phi (Deezer public API, khong can key/server).
+     * Gioi han cua API mien phi: moi bai chi 30 giay. */
+    FreeMusic::Track track;
+    const bool any_song = FreeMusic::IsAnySongRequest(song_name);
+    std::string query = song_name;
+    if (!any_song && !artist_name.empty()) {
+        query += " " + artist_name;
+    }
+    bool found = any_song ? FreeMusic::Random(track) : FreeMusic::Search(query, track);
+    if (!found && !any_song) {
+        /* Khong tim thay dung ten bai -> van phat mot bai bat ky, con hon
+         * tra loi "khong phat duoc". */
+        ESP_LOGW(TAG, "PlayMusic: khong tim thay '%s' -> phat bai bat ky", song_name.c_str());
+        found = FreeMusic::Random(track);
+    }
+    if (found && music_->StartStreaming(track.url)) {
+        ESP_LOGI(TAG, "PlayMusic: Deezer 30s '%s - %s'", track.title.c_str(), track.artist.c_str());
+        web_console::Notify("Nhac (Deezer, 30 giay): " + track.title + " - " + track.artist);
+        return true;
+    }
+
+    ESP_LOGE(TAG, "PlayMusic: khong co nguon nhac nao phat duoc");
+    return false;
 }
 
 bool Application::PlayRadio(const std::string& station_name) {
