@@ -11,7 +11,6 @@
 
 #include <functional>
 
-class Esp32Music;
 class Esp32Radio;
 
 /**
@@ -22,9 +21,6 @@ class Esp32Radio;
  */
 class McpFeatureTools {
 public:
-    /** Online music tools (play_song, set_display_mode). */
-    static void RegisterMusicTools(Esp32Music* music);
-
     /** Radio tools (play_station, play_url, stop, get_stations, set_display_mode). */
     static void RegisterRadioTools(Esp32Radio* radio);
 

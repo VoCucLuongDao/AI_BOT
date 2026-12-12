@@ -1,25 +1,23 @@
 #include "bt_link.h"
 
-#include <algorithm>
 #include <atomic>
-#include <cerrno>
 #include <cstdio>
-#include <cstdlib>
 #include <cstring>
-#include <fcntl.h>
 #include <mutex>
 #include <string>
 
-#include <esp_event.h>
+#include <driver/gpio.h>
+#include <driver/spi_master.h>
+#include <esp_attr.h>
+#include <esp_err.h>
 #include <esp_log.h>
+#include <esp_rom_sys.h>
+#include <esp_system.h>
 #include <esp_timer.h>
-#include <esp_wifi.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/queue.h>
 #include <freertos/semphr.h>
 #include <freertos/task.h>
-#include <lwip/inet.h>
-#include <lwip/sockets.h>
 
 #include "ble_store.h"
 #include "wifi_station.h"
@@ -33,29 +31,53 @@ namespace {
 constexpr int kQueueLen = 8;
 constexpr int kStatusQueueLen = 24;
 constexpr int kCommandRetryGapMs = 500;
+constexpr int kBusLoopMs = 10;
+/* Khi khong co audio/lenh nao khac chiem SPI, S3 poll WROOM moi 20 ms bang
+ * frame HEARTBEAT de lay STATUS tren MISO -> do tre dieu khien <= ~20 ms. */
+constexpr int kIdlePollIntervalMs = 20;
+constexpr int kPollReadyTimeoutMs = 20;
+constexpr int kControlMutexWaitMs = 100;
+constexpr int kControlReadyTimeoutMs = 100;
 constexpr int64_t kReplyTimeoutUs = 8 * 1000 * 1000;
 /* lenh connect (quet + 4 lan page) co the chiem ~55 s tren WROOM; giu co
  * "busy" lau hon the de S3 khong retry lenh lap trong luc WROOM dang lam. */
 constexpr int64_t kRemoteBusyTimeoutUs = 120 * 1000 * 1000;
-/* Khong tu dong disconnect khi heartbeat tre: luc A2DP stream + phat nhac,
- * coex co the nghen chieu TX Wi-Fi hang chuc giay -> S3 tu dong dong session,
- * WROOM reconnect va mat trang thai A2DP ("a2dp: da ngat ket noi"). Session
- * chet that van duoc don: TCP recv() tra 0/loi khi WROOM tat that, va accept()
- * CloseClientSocket() socket cu khi WROOM reconnect. Chi con busy-timeout. */
+
+constexpr spi_host_device_t kSpiHost = SPI2_HOST;
+constexpr gpio_num_t kReadyPin =
+    static_cast<gpio_num_t>(BT_LINK_S3_SPI_READY_PIN);
+
+enum SpiSendResult {
+    kSpiOk = 0,
+    kSpiNotReady,
+    kSpiMutexTimeout,
+    kSpiBuildError,
+    kSpiReadyTimeout,
+    kSpiTxError,
+};
 
 QueueHandle_t g_tx_queue;
 QueueHandle_t g_rx_queue;
 TaskHandle_t g_task;
-TaskHandle_t g_server_task;
-SemaphoreHandle_t g_socket_mutex;
+TaskHandle_t g_bus_task;
+SemaphoreHandle_t g_spi_mutex;
+SemaphoreHandle_t g_ready_sem;
+spi_device_handle_t g_spi_dev;
 
-volatile bool g_wifi_started;
 volatile bool g_ap_started;
 volatile bool g_ready;
+volatile bool g_wroom_alive;      /* co frame hop le trong BT_LINK_LINK_TIMEOUT_MS */
 volatile bool g_heard_wroom;
 volatile bool g_wroom_busy;
 volatile bool g_pending_reply;
 volatile int64_t g_last_rx_us;
+/* Moc lan cuoi gui OPUS_DATA (audio dang chay). Khi khac 0 va moi hon
+ * kAudioBusyWindowUs thi bt_bus KHONG gui HEARTBEAT: chinh cac transaction
+ * OPUS_DATA da poll MISO va duy tri liveness, con HEARTBEAT se tranh mutex
+ * voi frame audio -> OPUS_DATA bi bo (spi drop) -> WROOM underrun -> tieng
+ * ngat quang + TWS mat dong bo kenh (mot ben tai doi qua lai). */
+volatile int64_t g_last_audio_us;
+constexpr int64_t kAudioBusyWindowUs = 200 * 1000;
 std::atomic<int64_t> g_remote_busy_since_us{0};
 volatile uint8_t g_wroom_busy_seq;
 volatile uint8_t g_pending_seq;
@@ -64,22 +86,22 @@ volatile bool g_a2dp_connected;    /* WROOM broadcast 'a2dp: da ket noi/ngat' */
 /* Ten thiet bi A2DP dang ket noi (WROOM gui kem sau ' | peer='). */
 std::mutex g_a2dp_name_mutex;
 std::string g_a2dp_name;
-volatile uint32_t g_conn_epoch;    /* dem lan WROOM TCP connect thanh cong */
+volatile uint32_t g_conn_epoch;    /* dem phien WROOM moi / alive tro lai */
 uint8_t g_seq;
-int g_client_socket = -1;
-int g_udp_socket = -1;                 /* UDP send OPUS_DATA toi WROOM */
-sockaddr_in g_udp_peer{};              /* IP WROOM (tu TCP peer) + port co dinh */
-volatile bool g_udp_ready;
-std::atomic<uint16_t> g_udp_seq{0};    /* seq 16-bit cho datagram OPUS_DATA */
-/* Datagram OPUS_DATA bi bo (TX queue day / lwIP het pbuf). In trong dong
- * "pcm 5s" cua S3PcmStreamer de phan biet mat goi do S3 gui loi hay do
- * song WiFi (WROOM dem "mat" theo seq). */
-std::atomic<uint32_t> g_udp_drops{0};
+std::atomic<uint16_t> g_opus_seq{0};   /* seq 16-bit trong payload OPUS_DATA */
+/* Frame OPUS_DATA bi bo (mutex/READY timeout/SPI loi). In trong dong
+ * "pcm 5s" cua S3PcmStreamer de doi chieu voi so goi thieu ben WROOM. */
+std::atomic<uint32_t> g_spi_drops{0};
 char g_pending_command[BT_LINK_TEXT_LEN];
 int64_t g_pending_us;
 int64_t g_pending_timeout_us;
 int64_t g_last_command_tx_us;
-esp_event_handler_instance_t g_wifi_event_instance;
+
+/* Buffer SPI full-duplex: ca tx (MOSI) va rx (MISO) deu phai DMA-capable +
+ * word aligned (DMA_CH_AUTO). Chi dung trong g_spi_mutex nen mot cap buffer
+ * tinh la du. */
+WORD_ALIGNED_ATTR uint8_t g_spi_tx_frame[BT_LINK_FRAME_LEN];
+WORD_ALIGNED_ATTR uint8_t g_spi_rx_frame[BT_LINK_FRAME_LEN];
 
 int64_t TimeoutForCommand(const char* command) {
     /* Quet BT tren WROOM (cm01, ~13-40s + ghi NVS), connect = toi da 3 lan
@@ -89,7 +111,6 @@ int64_t TimeoutForCommand(const char* command) {
     if (std::strncmp(command, "connect ", 8) == 0 ||
         std::strncmp(command, "cm01", 4) == 0 ||
         std::strcmp(command, "scan") == 0) {
-        /* 'scan' tren WROOM = quet BT ~13-40s + ghi NVS (nhu cm01). */
         return 150 * 1000 * 1000;
     }
     if (std::strcmp(command, "test-mp3") == 0) {
@@ -109,108 +130,6 @@ void CopyText(char* dst, size_t len, const char* src) {
     }
 }
 
-/* Gui tron 1 record (control/status packet).
- *
- * EAGAIN = cua so TCP day TAM THOI (WROOM dang ban encode A2DP/BT, hoac vua
- * mat song -> phia S3 con retransmit). Truoc day EAGAIN -> false -> caller
- * dong socket ngay ("Socket chet, da dong") du link con song, WROOM phai
- * reconnect + suspend/resume A2DP -> im tieng 8-10 s. Log 12/2026:
- * "W BtLink: send() failed: errno=11" ngay sau lenh 'disconnect', roi
- * "Socket chet, da dong (type=10)" va S3 mat link ~70 s.
- * => MSG_DONTWAIT + thu lai toi 10 x 10 ms (100 ms) truoc khi ket luan chet;
- * khong bao gio block vo han (socket khong co SO_SNDTIMEO).
- * Partial send: gui not phan con lai (framing fixed-record cua WROOM doi hoi
- * du record, khong duoc bo giua). */
-bool SendAll(int socket, const void* data, size_t len) {
-    const auto* bytes = static_cast<const uint8_t*>(data);
-    size_t sent = 0;
-    int full_streak = 0;
-    while (sent < len) {
-        const int ret = send(socket, bytes + sent, len - sent, MSG_DONTWAIT);
-        if (ret > 0) {
-            sent += static_cast<size_t>(ret);
-            full_streak = 0;
-            continue;
-        }
-        if (ret < 0 && (errno == EAGAIN || errno == EWOULDBLOCK) &&
-            full_streak < 10) {
-            ++full_streak;
-            vTaskDelay(pdMS_TO_TICKS(10));
-            continue;
-        }
-        ESP_LOGW(TAG, "send() failed: errno=%d (%s) sau %u/%u byte", errno,
-                 ret < 0 ? (errno == EAGAIN || errno == EWOULDBLOCK
-                                ? "EAGAIN - cua so TCP day"
-                                : strerror(errno))
-                         : "closed",
-                 static_cast<unsigned>(sent), static_cast<unsigned>(len));
-        return false;
-    }
-    return true;
-}
-
-/* OPUS_DATA la real-time 50 goi/s: WROOM ban A2DP/BT encode co the khong
- * doc TCP kip -> cua so receive day -> send() blocking giu socket mutex
- * toi da 8s -> toan bo stream dung hang -> audio giat hang giay (da gap:
- * 'goi' dung yen 2-4s, ring WROOM=0). MSG_DONTWAIT tren lwIP la
- * all-or-nothing cho goi 518B -> khong pha framing fixed-record cua
- * WROOM. Nhung drop ngay moi EAGAIN = mat frame 20ms = van nghe giat.
- * => Cho socket writable toi da ~120ms (select) roi moi drop: jitter
- * ngan duoc hap thu (frame tre chu khong mat), chi frame bi mat khi
- * WROOM nghen that su. Partial send (hiem) van hoan tat bang SendAll. */
-bool SendOpusDataNb(int socket, const bt_link_packet_t& pkt) {
-    static int s_nb_drops = 0;
-    /* KHONG dung select() cho socket writable: lwIP select() tung panic
-     * tcpip thread (LoadProhibited, select_cb_list hong) - xem comment
-     * trong BtLinkServerTask. Retry MSG_DONTWAIT + vTaskDelay(10ms):
-     * 12 lan ~ 120 ms, tuong duong ngan sach cho cu cua select cu. */
-    for (int attempt = 0; attempt < 12; ++attempt) {
-        const int ret = send(socket, &pkt, sizeof(pkt), MSG_DONTWAIT);
-        if (ret == static_cast<int>(sizeof(pkt))) {
-            return true;
-        }
-        if (ret < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
-            vTaskDelay(pdMS_TO_TICKS(10));
-            continue;
-        }
-        if (ret < 0) {
-            ESP_LOGW(TAG, "OPUS_DATA send loi: errno=%d (%s)", errno,
-                     strerror(errno));
-            return false;
-        }
-        /* Partial write: gui not phan con lai (blocking, rat hiem). */
-        return SendAll(socket,
-                       reinterpret_cast<const uint8_t*>(&pkt) + ret,
-                       sizeof(pkt) - static_cast<size_t>(ret));
-    }
-    if (++s_nb_drops % 50 == 1) {
-        ESP_LOGW(TAG, "OPUS_DATA drop: TCP window day (%d goi)", s_nb_drops);
-    }
-    return true;    /* bo frame, khong huy stream */
-}
-
-bool SendPacket(uint8_t type, uint8_t seq, const char* text) {
-    if (!g_ready || g_socket_mutex == nullptr) {
-        return false;
-    }
-    bt_link_packet_t pkt{};
-    pkt.magic = BT_LINK_MAGIC;
-    pkt.version = BT_LINK_VERSION;
-    pkt.type = type;
-    pkt.seq = seq;
-    CopyText(pkt.data.text, sizeof(pkt.data.text), text);
-    pkt.length = static_cast<uint16_t>(std::strlen(pkt.data.text) + 1);
-
-    xSemaphoreTake(g_socket_mutex, portMAX_DELAY);
-    const int socket = g_client_socket;
-    const bool sent = socket >= 0 && SendAll(socket, &pkt, sizeof(pkt));
-    xSemaphoreGive(g_socket_mutex);
-    if (!sent) {
-        ESP_LOGD(TAG, "TCP send failed or WROOM is not connected");
-    }
-    return sent;
-}
-
 void QueueStatusText(const char* text) {
     if (g_rx_queue == nullptr || text == nullptr || text[0] == '\0') {
         return;
@@ -220,30 +139,32 @@ void QueueStatusText(const char* text) {
     xQueueSend(g_rx_queue, copy, 0);
 }
 
-void HandleStatus(const bt_link_packet_t& pkt) {
-    /* STATUS payload (protocol v3): [0]=code, [1..]=NUL-terminated text.
-     * Quyet dinh dua tren `code`; `text` chi de hien thi nen doi cau chu /
-     * ngon ngu khong lam hong peer. */
-    if (pkt.type != BT_LINK_MSG_STATUS || pkt.length < 2 ||
-        pkt.length > sizeof(pkt.data.text) ||
-        std::memchr(pkt.data.text + 1, '\0', pkt.length - 1) == nullptr) {
+/* STATUS payload (protocol v5): [0]=code, [1..]=NUL-terminated text.
+ * Quyet dinh dua tren `code`; `text` chi de hien thi nen doi cau chu /
+ * ngon ngu khong lam hong peer. */
+void HandleStatus(uint8_t seq, const uint8_t* payload, uint16_t length,
+                  bool already_bumped_epoch) {
+    if (length < 2 || length > BT_LINK_STATUS_MAX_LEN) {
         return;
     }
-    const uint8_t code = static_cast<uint8_t>(pkt.data.text[0]);
-    const char* text = pkt.data.text + 1;
+    const uint8_t code = payload[0];
+    const char* text = reinterpret_cast<const char*>(payload + 1);
+    if (std::memchr(text, '\0', length - 1) == nullptr) {
+        return;
+    }
     const bool first_contact = !g_heard_wroom;
-    g_last_rx_us = esp_timer_get_time();
     g_heard_wroom = true;
+    bool queue_text = true;
 
     switch (code) {
         case BT_LINK_STATUS_LINK_BUSY:
             /* Lenh da duoc nhan nhung CHUA xong (scan/connect dai). */
             g_wroom_busy = true;
-            g_wroom_busy_seq = pkt.seq;
+            g_wroom_busy_seq = seq;
             g_remote_busy_since_us = g_last_rx_us;
             return;
         case BT_LINK_STATUS_LINK_IDLE:
-            if (pkt.seq == g_wroom_busy_seq) {
+            if (seq == g_wroom_busy_seq) {
                 g_wroom_busy = false;
                 g_remote_busy_since_us = 0;
             }
@@ -253,14 +174,19 @@ void HandleStatus(const bt_link_packet_t& pkt) {
             /* Neu la reply toi lenh dang cho (connect/scan co the tra ve
              * LINK_IDLE thay vi COMMAND_DONE) thi xoa pending de khong block
              * cac lenh ke tiep. */
-            if (g_pending_reply && pkt.seq == g_pending_seq) {
+            if (g_pending_reply && seq == g_pending_seq) {
                 g_pending_reply = false;
                 g_pending_command[0] = '\0';
             }
             return;
         case BT_LINK_STATUS_LINK_CONNECTED:
+            /* WROOM (re)mo phien link: S3 phai gui lai OPUS_START. Neu frame
+             * nay vua lam alive tro lai thi epoch da tang roi. */
+            if (!already_bumped_epoch) {
+                g_conn_epoch = static_cast<uint32_t>(g_conn_epoch) + 1u;
+            }
             if (first_contact) {
-                /* Link local S3<->WROOM qua SoftAP AI_BOT - KHONG phai STA/
+                /* Link local S3<->WROOM qua SPI - KHONG phai STA/
                  * internet, khong lien quan AI server. */
                 QueueStatusText("WROOM link local OK (AP AI_BOT, khong phai internet)");
             }
@@ -272,17 +198,23 @@ void HandleStatus(const bt_link_packet_t& pkt) {
             S3PcmStreamer::SetPaused(false);
             return;
         case BT_LINK_STATUS_OPUS_A2DP_READY:
+            /* CHI set co: KHONG goi S3PcmStreamer::RequestRestart() o day.
+             * Truoc day WROOM gui READY sau MOI OPUS_START (bt_a2dp_resume
+             * -> bt_a2dp_is_streaming) -> S3 RequestRestart -> gui OPUS_START
+             * -> WROOM lai READY -> vong lap vo tan moi 30-60 ms; moi lan
+             * WROOM opus_stream_start xoa ring -> KHONG CO AM THANH, A2DP ngat.
+             * WROOM gio tu idempotent khi OPUS_START trung tham so; S3 chi
+             * gui lai START khi epoch link doi (WROOM song lai). */
             g_opus_a2dp_ready = true;
             return;
         case BT_LINK_STATUS_OPUS_STATS:
         case BT_LINK_STATUS_OPUS_START_FAILED:
         case BT_LINK_STATUS_A2DP_STREAMING:
             break;   /* chi hien thi tren console */
-        case BT_LINK_STATUS_A2DP_CONNECTED:
-            g_a2dp_connected = true;
+        case BT_LINK_STATUS_A2DP_CONNECTED: {
             {
-                /* WROOM kem ten thiet bi sau ' | peer=' (protocol v3, text
-                 * chi de hien thi nen thieu cung khong sao). */
+                /* WROOM kem ten thiet bi sau ' | peer=' (text chi de hien
+                 * thi nen thieu cung khong sao). */
                 const char* kPeerMarker = " | peer=";
                 const char* peer = std::strstr(text, kPeerMarker);
                 std::string name =
@@ -290,9 +222,19 @@ void HandleStatus(const bt_link_packet_t& pkt) {
                 while (!name.empty() && (name.back() == ' ' || name.back() == '\r')) {
                     name.pop_back();
                 }
+                bool was_connected = g_a2dp_connected;
+                std::string old_name;
                 {
                     std::lock_guard<std::mutex> lock(g_a2dp_name_mutex);
+                    old_name = g_a2dp_name;
                     g_a2dp_name = name;
+                }
+                g_a2dp_connected = true;
+                /* WROOM lap lai trang thai A2DP dinh ky de S3 reboot nhanh
+                 * van biet loa dang ket noi; chi hien console khi doi. */
+                if (was_connected && name == old_name) {
+                    queue_text = false;
+                    return;
                 }
                 /* Danh sach BLE chi chua thiet bi DA TUNG ket noi: uu tien
                  * ten do web yeu cau (pending), neu khong co thi dung ten
@@ -305,7 +247,12 @@ void HandleStatus(const bt_link_packet_t& pkt) {
                 }
             }
             break;
+        }
         case BT_LINK_STATUS_A2DP_DISCONNECTED:
+            if (!g_a2dp_connected) {
+                queue_text = false;
+                return;
+            }
             g_a2dp_connected = false;
             {
                 std::lock_guard<std::mutex> lock(g_a2dp_name_mutex);
@@ -314,285 +261,262 @@ void HandleStatus(const bt_link_packet_t& pkt) {
             break;
         case BT_LINK_STATUS_COMMAND_DONE:
             /* Chi status mang dung seq cua lenh dang cho moi la reply that.
-             * Broadcast nen (heartbeat, opus stats, a2dp) dung seq 0; truoc
-             * day chung cung xoa g_pending_reply nen mot status dinh ky lam
-             * mat retry va bao "da co phan hoi" sai. */
+             * Broadcast nen (heartbeat, opus stats, a2dp) dung seq 0. */
             if (std::strcmp(text, "cm02-event:connect-failed") == 0) {
                 ble_store::ClearPendingConnect();
             }
-            if (g_pending_reply && pkt.seq == g_pending_seq) {
+            if (g_pending_reply && seq == g_pending_seq) {
                 g_pending_reply = false;
                 g_pending_command[0] = '\0';
             }
             break;
         case BT_LINK_STATUS_INFO:
+            /* Heartbeat dinh ky cua WROOM: chi cap nhat liveness, khong dua
+             * vao web console (tranh spam 1 dong/5 s). */
+            if (std::strcmp(text, "link:hb") == 0) {
+                return;
+            }
+            break;
         default:
             break;
     }
-    QueueStatusText(text);
-}
-
-void OnWifiEvent(void*, esp_event_base_t base, int32_t id, void*) {
-    if (base != WIFI_EVENT) {
-        return;
-    }
-    if (id == WIFI_EVENT_STA_START) {
-        g_wifi_started = true;
-        ESP_LOGI(TAG, "Wi-Fi STA da khoi dong; bat AP AI_BOT");
-    } else if (id == WIFI_EVENT_STA_STOP) {
-        g_wifi_started = false;
-    } else if (id == WIFI_EVENT_AP_START) {
-        g_ap_started = true;
-        ESP_LOGI(TAG, "SoftAP AI_BOT san sang tai 192.168.4.1");
-    } else if (id == WIFI_EVENT_AP_STOP) {
-        g_ap_started = false;
-        /* Boot: driver restart AP 1 lan khi doi mode STA->AP|STA (CSA sang
-         * kenh cua STA). Khong phai loi -> INFO de khong doa nguoi doc log. */
-        ESP_LOGI(TAG, "SoftAP AI_BOT dung (driver restart AP)");
+    if (queue_text) {
+        QueueStatusText(text);
     }
 }
 
-/* SoftAP do WifiStation tao (chu so huu duy nhat cua esp_wifi). Ham nay chi
- * con la lop dat ten cho tham so AP cua link: SSID/password/kenh/client lay
- * tu protocol header, khong con goi esp_wifi_set_mode/set_config o day. */
+void MarkWroomDown() {
+    g_wroom_alive = false;
+    g_heard_wroom = false;
+    g_wroom_busy = false;
+    g_remote_busy_since_us.store(0, std::memory_order_relaxed);
+    if (g_a2dp_connected) {
+        g_a2dp_connected = false;
+        std::lock_guard<std::mutex> lock(g_a2dp_name_mutex);
+        g_a2dp_name.clear();
+    }
+    ESP_LOGW(TAG, "WROOM link mat (%d ms khong co frame hop le)",
+             BT_LINK_LINK_TIMEOUT_MS);
+}
+
+/* Frame MISO hop le tu WROOM (STATUS hoac HEARTBEAT filler): cap nhat
+ * liveness va xu ly STATUS. Duoc goi khi dang giu g_spi_mutex. */
+void HandleWroomFrame(const uint8_t* frame, uint16_t payload_len) {
+    const uint8_t type = frame[2];
+    const uint8_t seq = frame[3];
+    const uint8_t* payload = frame + BT_LINK_HEADER_LEN;
+    const int64_t now = esp_timer_get_time();
+    g_last_rx_us = now;
+
+    bool bumped = false;
+    if (!g_wroom_alive) {
+        g_wroom_alive = true;
+        g_conn_epoch = static_cast<uint32_t>(g_conn_epoch) + 1u;
+        bumped = true;
+        ESP_LOGI(TAG, "WROOM link alive (SPI, heap %u)",
+                 static_cast<unsigned>(esp_get_free_heap_size()));
+    }
+    if (type == BT_LINK_MSG_STATUS) {
+        HandleStatus(seq, payload, payload_len, bumped);
+    }
+    /* HEARTBEAT / type khac: chi tinh la frame hop le de duy tri liveness. */
+}
+
 bool StartAccessPoint() {
     if (!WifiStation::GetInstance().StartSoftAp(
             BT_LINK_AP_SSID, BT_LINK_AP_PASSWORD, BT_LINK_AP_CHANNEL,
             BT_LINK_AP_MAX_CLIENTS)) {
         return false;
     }
-    /* Set ngay de BtLinkServerTask khong goi lai StartSoftAp() truoc khi
-     * event AP_START den (race gay restart AP). */
-    g_ap_started = true;
-    ESP_LOGI(TAG, "SoftAP SSID=%s; TCP port=%u", BT_LINK_AP_SSID,
-             static_cast<unsigned>(BT_LINK_TCP_PORT));
+    if (!g_ap_started) {
+        g_ap_started = true;
+        ESP_LOGI(TAG, "SoftAP %s san sang (web http://%s); WROOM link SPI %d Hz",
+                 BT_LINK_AP_SSID, BT_LINK_AP_IP, BT_LINK_SPI_CLOCK_HZ);
+        web_console::Notify(
+            "[BT] WROOM link SPI; AP AI_BOT web http://192.168.4.1");
+    }
     return true;
 }
 
-void CloseClientSocket() {
-    xSemaphoreTake(g_socket_mutex, portMAX_DELAY);
-    if (g_client_socket >= 0) {
-        shutdown(g_client_socket, SHUT_RDWR);
-        close(g_client_socket);
-        g_client_socket = -1;
+void IRAM_ATTR ReadyIsr(void*) {
+    BaseType_t higher_woken = pdFALSE;
+    if (g_ready_sem != nullptr) {
+        xSemaphoreGiveFromISR(g_ready_sem, &higher_woken);
     }
-    xSemaphoreGive(g_socket_mutex);
+    if (higher_woken == pdTRUE) {
+        portYIELD_FROM_ISR();
+    }
 }
 
-void BtLinkServerTask(void*) {
-    while (!g_ap_started) {
-        if (g_wifi_started && !StartAccessPoint()) {
-            vTaskDelay(pdMS_TO_TICKS(1000));
-        } else {
-            vTaskDelay(pdMS_TO_TICKS(200));
-        }
-    }
-
-    const int listener = socket(AF_INET, SOCK_STREAM, IPPROTO_IP);
-    if (listener < 0) {
-        ESP_LOGE(TAG, "TCP socket create failed: errno=%d", errno);
-        vTaskDelete(nullptr);
-        return;
-    }
-    int reuse = 1;
-    if (setsockopt(listener, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse)) != 0) {
-        ESP_LOGW(TAG, "TCP SO_REUSEADDR setup failed: errno=%d", errno);
-    }
-    sockaddr_in address{};
-    address.sin_family = AF_INET;
-    address.sin_port = htons(BT_LINK_TCP_PORT);
-    address.sin_addr.s_addr = htonl(INADDR_ANY);
-    if (bind(listener, reinterpret_cast<sockaddr*>(&address), sizeof(address)) != 0 ||
-        listen(listener, 1) != 0) {
-        ESP_LOGE(TAG, "TCP listen failed: errno=%d", errno);
-        close(listener);
-        vTaskDelete(nullptr);
-        return;
-    }
-
-    g_ready = true;
-    ESP_LOGI(TAG, "TCP server san sang tai %s:%u", BT_LINK_AP_IP,
-             static_cast<unsigned>(BT_LINK_TCP_PORT));
-    web_console::Notify("[BT] AP S3 AI_BOT san sang; TCP port 3333, web http://192.168.4.1");
-
-    /* KHONG dung select() cho listener/client: tren lwIP cua ESP-IDF, khi
-     * packet TCP den dung luc mot task dang nam trong select(), danh sach
-     * noi bo `select_cb_list` bi ghi hong va tcpip thread panic
-     * (LoadProhibited trong event_callback). Thay bang accept() non-blocking
-     * + recv() co SO_RCVTIMEO -> khong con duong nao cham vao select. */
-    const int listener_flags = fcntl(listener, F_GETFL, 0);
-    if (listener_flags < 0 ||
-        fcntl(listener, F_SETFL, listener_flags | O_NONBLOCK) < 0) {
-        ESP_LOGW(TAG, "Khong dat duoc O_NONBLOCK cho listener: errno=%d", errno);
-    }
-
+/* Cho WROOM READY = high (slave da arm DMA receive). Dung ISR + semaphore
+ * thay polling vTaskDelay(1) vi FREERTOS_HZ=100 (1 tick = 10 ms). */
+bool WaitSpiReady(TickType_t timeout) {
+    const TickType_t start = xTaskGetTickCount();
     for (;;) {
-        if (!g_ap_started) {
-            if (g_wifi_started) {
-                StartAccessPoint();
-            }
-            vTaskDelay(pdMS_TO_TICKS(500));
-            continue;
+        if (gpio_get_level(kReadyPin) == 1) {
+            return true;
         }
-        sockaddr_in peer{};
-        socklen_t peer_len = sizeof(peer);
-        int client = accept(listener, reinterpret_cast<sockaddr*>(&peer), &peer_len);
-        if (client < 0) {
-            if (errno == EAGAIN || errno == EWOULDBLOCK) {
-                vTaskDelay(pdMS_TO_TICKS(100));
-            } else if (errno != EINTR) {
-                ESP_LOGW(TAG, "TCP accept failed: errno=%d", errno);
-                vTaskDelay(pdMS_TO_TICKS(500));
-            }
-            continue;
+        const TickType_t elapsed = xTaskGetTickCount() - start;
+        if (elapsed >= timeout) {
+            return false;
         }
-        /* Client phai o che do blocking (co timeout rieng ben duoi); lwIP co
-         * the ke thua O_NONBLOCK tu listener nen xoa co nay di. */
-        const int client_flags = fcntl(client, F_GETFL, 0);
-        if (client_flags >= 0) {
-            fcntl(client, F_SETFL, client_flags & ~O_NONBLOCK);
+        const TickType_t remain = timeout - elapsed;
+        if (xSemaphoreTake(g_ready_sem, remain) != pdTRUE) {
+            return false;
         }
-        /* Stream audio co the backpressure (WROOM giai ma cham / dang pause):
-         * send() block toi da 8s. Trong luc block, g_socket_mutex dang bi giu
-         * nen cac goi status/lenh bi tre; 8s la du dai cho jitter WiFi binh
-         * thuong va du ngan de khong treo UART khi WROOM chet that. */
-        timeval send_timeout{8, 0};
-        if (setsockopt(client, SOL_SOCKET, SO_SNDTIMEO,
-                       &send_timeout, sizeof(send_timeout)) != 0) {
-            ESP_LOGW(TAG, "TCP send timeout setup failed: errno=%d", errno);
-        }
-        /* recv() blocking 200 ms: tuong duong timeout cua select cu. */
-        timeval recv_timeout{0, 200 * 1000};
-        if (setsockopt(client, SOL_SOCKET, SO_RCVTIMEO,
-                       &recv_timeout, sizeof(recv_timeout)) != 0) {
-            ESP_LOGW(TAG, "TCP recv timeout setup failed: errno=%d", errno);
-        }
-        int nodelay = 1;
-        setsockopt(client, IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof(nodelay));
-        CloseClientSocket();
-        xSemaphoreTake(g_socket_mutex, portMAX_DELAY);
-        g_client_socket = client;
-        g_conn_epoch = static_cast<uint32_t>(g_conn_epoch) + 1u;
-        xSemaphoreGive(g_socket_mutex);
-        /* UDP OPUS_DATA: hoc IP WROOM tu TCP peer, gui toi port co dinh
-         * BT_LINK_UDP_PORT. Socket tao luoi 1 lan, dung lai moi ket noi. */
-        if (g_udp_socket < 0) {
-            g_udp_socket = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
-            /* Buffer gui lon hon (lwIP mac dinh ~5.7 KB): mot dot coex lam
-             * WiFi nghen 50-100 ms van du cho ~5 frame 20 ms thay vi bo
-             * ngay (log "OPUS_DATA UDP drop"). Khong dung cho TCP. */
-            if (g_udp_socket >= 0) {
-                int sndbuf = 8 * 1024;
-                setsockopt(g_udp_socket, SOL_SOCKET, SO_SNDBUF, &sndbuf,
-                           sizeof(sndbuf));
-            }
-        }
-        sockaddr_in udp_peer{};
-        socklen_t udp_peer_len = sizeof(udp_peer);
-        if (g_udp_socket >= 0 &&
-            getpeername(client, reinterpret_cast<sockaddr*>(&udp_peer),
-                        &udp_peer_len) == 0) {
-            udp_peer.sin_port = htons(BT_LINK_UDP_PORT);
-            std::memcpy(&g_udp_peer, &udp_peer, sizeof(udp_peer));
-            g_udp_ready = true;
-            /* Phien UDP moi: WROOM chua co baseline seq -> bat dau tu 0. */
-            g_udp_seq.store(0, std::memory_order_relaxed);
-        }
-        g_heard_wroom = false;
-        ESP_LOGI(TAG, "WROOM TCP connected (stack HWM=%u byte)",
-                 static_cast<unsigned>(uxTaskGetStackHighWaterMark(nullptr)));
+        /* Thuc day co the do canh cu: kiem tra lai muc READY. */
+    }
+}
 
-        bt_link_packet_t pkt{};
-        size_t received = 0;
-        while (true) {
-            const int64_t now = esp_timer_get_time();
-            const int64_t busy_since_us =
-                g_remote_busy_since_us.load(std::memory_order_relaxed);
-            const bool remote_busy = g_wroom_busy && busy_since_us > 0;
-            const bool busy_timeout =
-                remote_busy && now - busy_since_us > kRemoteBusyTimeoutUs;
-            if (busy_timeout) {
-                ESP_LOGW(TAG, "WROOM command-busy timeout; closing stale TCP session");
-                break;
+/* Sau khi gui xong 1 khung, WROOM post_trans_cb keo READY xuong. Phai
+ * cho thay READY=0 truoc khi gui transaction ke tiep, neu khong co the
+ * gui nham khi WROOM chua arm lai DMA (MISO se thanh rac/CRC loi). WROOM
+ * giu READY thap >=100 us sau moi transaction de S3 kip thay. */
+void WaitSpiReadyRelease() {
+    while (xSemaphoreTake(g_ready_sem, 0) == pdTRUE) {
+        /* Xoa token cu (canh len cua lan arm truoc). */
+    }
+    const int64_t start = esp_timer_get_time();
+    while (gpio_get_level(kReadyPin) != 0) {
+        if (esp_timer_get_time() - start > 5000) {
+            static uint32_t release_timeouts;
+            if (++release_timeouts <= 5 || (release_timeouts % 200) == 0) {
+                ESP_LOGW(TAG, "WROOM READY khong ha sau transaction (lan %u)",
+                         static_cast<unsigned>(release_timeouts));
             }
-            int ret = recv(client, reinterpret_cast<uint8_t*>(&pkt) + received,
-                           sizeof(pkt) - received, 0);
-            if (ret == 0) {
-                break;      /* WROOM dong ket noi */
-            }
-            if (ret < 0) {
-                if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) {
-                    /* Het 200 ms timeout (err_to_errno(ERR_TIMEOUT) = EWOULDBLOCK):
-                     * nghi 1 tick de khong quay vong nong neu socket lo o
-                     * non-blocking, roi kiem tra heartbeat. */
-                    vTaskDelay(1);
-                    continue;
-                }
-                break;
-            }
-            received += static_cast<size_t>(ret);
-            if (received == sizeof(pkt)) {
-                uint8_t* raw = reinterpret_cast<uint8_t*>(&pkt);
-                if (raw[0] == BT_LINK_MAGIC && raw[1] == BT_LINK_VERSION) {
-                    HandleStatus(pkt);
-                    received = 0;
-                } else {
-                    /* Desync framing: peer partial-send record -> moi
-                     * record sau lech pha, magic sai mai mai (heartbeat
-                     * timeout gia). Quet header that, giu phan duoi lam
-                     * dau record moi - tu resync trong 1-2 block. */
-                    size_t k = 1;
-                    for (; k + 1 < sizeof(pkt); ++k) {
-                        if (raw[k] == BT_LINK_MAGIC &&
-                            raw[k + 1] == BT_LINK_VERSION) {
-                            break;
-                        }
-                    }
-                    static int s_resync_count;
-                    if (k + 1 < sizeof(pkt)) {
-                        std::memmove(raw, raw + k, sizeof(pkt) - k);
-                        received = sizeof(pkt) - k;
-                        if (++s_resync_count <= 5 ||
-                            (s_resync_count % 100) == 0) {
-                            ESP_LOGW(TAG,
-                                     "WROOM TCP resync: lech %u byte, giu %u byte (lan %d)",
-                                     static_cast<unsigned>(k),
-                                     static_cast<unsigned>(received),
-                                     s_resync_count);
-                        }
-                    } else {
-                        received = 0;
-                    }
-                }
-            }
+            return;
         }
-        CloseClientSocket();
-        g_heard_wroom = false;
-        g_wroom_busy = false;
-        /* UDP peer gio la stale: OPUS_DATA se bay vao IP chet cho toi khi
-         * WROOM reconnect (accept() set lai g_udp_peer). Chan som hon. */
-        g_udp_ready = false;
-        /* WROOM la A2DP source: TCP rot = khong the con A2DP. Truoc day co
-         * g_a2dp_connected giu true -> /api/state van bao a2dp=true, web hien
-         * nut "Disconnect" cho mot link da chet va bam vao chi nhan 503. */
-        if (g_a2dp_connected) {
-            g_a2dp_connected = false;
-            std::lock_guard<std::mutex> lock(g_a2dp_name_mutex);
-            g_a2dp_name.clear();
+        esp_rom_delay_us(5);
+    }
+}
+
+/* Trao doi 1 frame full-duplex tren SPI (dang giu g_spi_mutex): MOSI gui
+ * frame S3 -> WROOM, MISO nhan frame WROOM -> S3 (STATUS/HEARTBEAT) va xu ly
+ * ngay. Moi transaction luon 524 byte ca hai chieu. */
+SpiSendResult SpiExchangeLocked(uint8_t type, uint8_t seq, const void* payload,
+                                uint16_t payload_len, TickType_t ready_timeout) {
+    if (g_spi_dev == nullptr) {
+        return kSpiNotReady;
+    }
+    const uint16_t total = bt_link_frame_build(
+        g_spi_tx_frame, sizeof(g_spi_tx_frame), type, seq, payload, payload_len);
+    if (total == 0) {
+        return kSpiBuildError;
+    }
+    /* Padding sau CRC ve 0 cho du khung 524 byte tren SPI. */
+    if (total < BT_LINK_FRAME_LEN) {
+        std::memset(g_spi_tx_frame + total, 0, BT_LINK_FRAME_LEN - total);
+    }
+    if (!WaitSpiReady(ready_timeout)) {
+        return kSpiReadyTimeout;
+    }
+    std::memset(g_spi_rx_frame, 0, sizeof(g_spi_rx_frame));
+    spi_transaction_t trans{};
+    trans.length = BT_LINK_FRAME_LEN * 8;
+    trans.rxlength = BT_LINK_FRAME_LEN * 8;
+    trans.tx_buffer = g_spi_tx_frame;
+    trans.rx_buffer = g_spi_rx_frame;
+    const esp_err_t err = spi_device_polling_transmit(g_spi_dev, &trans);
+    WaitSpiReadyRelease();
+    if (err != ESP_OK) {
+        return kSpiTxError;
+    }
+    const int payload_len_rx =
+        bt_link_frame_check(g_spi_rx_frame, BT_LINK_FRAME_LEN);
+    if (payload_len_rx >= 0) {
+        HandleWroomFrame(g_spi_rx_frame, static_cast<uint16_t>(payload_len_rx));
+    } else {
+        static uint32_t bad_miso;
+        const uint32_t n = ++bad_miso;
+        if (n <= 5 || (n % 200) == 0) {
+            ESP_LOGW(TAG,
+                     "SPI MISO frame khong hop le (lan %u, %02x %02x %02x %02x %02x %02x %02x %02x) - bo qua",
+                     static_cast<unsigned>(n),
+                     g_spi_rx_frame[0], g_spi_rx_frame[1], g_spi_rx_frame[2],
+                     g_spi_rx_frame[3], g_spi_rx_frame[4], g_spi_rx_frame[5],
+                     g_spi_rx_frame[6], g_spi_rx_frame[7]);
         }
-        ESP_LOGW(TAG, "WROOM TCP disconnected (stack HWM=%u byte)",
-                 static_cast<unsigned>(uxTaskGetStackHighWaterMark(nullptr)));
+    }
+    return kSpiOk;
+}
+
+SpiSendResult SendSpiFrame(uint8_t type, uint8_t seq, const void* payload,
+                           uint16_t payload_len, TickType_t mutex_wait,
+                           TickType_t ready_timeout) {
+    if (!g_ready || g_spi_mutex == nullptr || g_spi_dev == nullptr) {
+        return kSpiNotReady;
+    }
+    if (xSemaphoreTake(g_spi_mutex, mutex_wait) != pdTRUE) {
+        return kSpiMutexTimeout;
+    }
+    const SpiSendResult result =
+        SpiExchangeLocked(type, seq, payload, payload_len, ready_timeout);
+    xSemaphoreGive(g_spi_mutex);
+    return result;
+}
+
+bool SendCommandFrame(uint8_t seq, const char* command) {
+    char text[BT_LINK_TEXT_LEN];
+    CopyText(text, sizeof(text), command);
+    const uint16_t len = static_cast<uint16_t>(std::strlen(text) + 1);
+    const SpiSendResult result = SendSpiFrame(
+        BT_LINK_MSG_COMMAND, seq, text, len,
+        pdMS_TO_TICKS(kControlMutexWaitMs),
+        pdMS_TO_TICKS(kControlReadyTimeoutMs));
+    if (result != kSpiOk) {
+        ESP_LOGW(TAG, "COMMAND seq %u gui SPI that bai (result %d)",
+                 static_cast<unsigned>(seq), static_cast<int>(result));
+    }
+    return result == kSpiOk;
+}
+
+/* Task poll bus SPI: khi khong co audio/lenh khac chiem bus, gui HEARTBEAT
+ * moi 20 ms de nhan STATUS tren MISO; WROOM luon tra loi bang STATUS hoac
+ * HEARTBEAT nen moi transaction thanh cong cung cap nhat liveness ca hai
+ * phia. Khi audio dang chay, chinh cac transaction OPUS_DATA da dong vai tro
+ * poll/status duy tri liveness, khong can gui them HEARTBEAT. */
+void BtLinkBusTask(void*) {
+    for (;;) {
+        const int64_t now = esp_timer_get_time();
+        /* Audio dang chay: bo HEARTBEAT de khong tranh mutex/READY voi
+         * OPUS_DATA (xem g_last_audio_us). */
+        const bool audio_active =
+            g_last_audio_us != 0 &&
+            now - g_last_audio_us < kAudioBusyWindowUs;
+        if (!audio_active &&
+            (g_last_rx_us == 0 ||
+             now - g_last_rx_us >=
+                 static_cast<int64_t>(kIdlePollIntervalMs) * 1000)) {
+            SendSpiFrame(BT_LINK_MSG_HEARTBEAT, 0, nullptr, 0, 0,
+                         pdMS_TO_TICKS(kPollReadyTimeoutMs));
+        }
+        const int64_t after = esp_timer_get_time();
+        if (g_wroom_alive &&
+            after - g_last_rx_us >
+                static_cast<int64_t>(BT_LINK_LINK_TIMEOUT_MS) * 1000) {
+            MarkWroomDown();
+        }
+        vTaskDelay(pdMS_TO_TICKS(kBusLoopMs));
     }
 }
 
 void BtLinkTask(void*) {
     char command[BT_LINK_TEXT_LEN];
     char status[BT_LINK_TEXT_LEN];
+    int64_t last_ap_retry_us = 0;
 
     for (;;) {
         if (!g_ready) {
             vTaskDelay(pdMS_TO_TICKS(250));
             continue;
+        }
+
+        if (!g_ap_started) {
+            const int64_t now = esp_timer_get_time();
+            if (now - last_ap_retry_us >= 2000 * 1000) {
+                last_ap_retry_us = now;
+                StartAccessPoint();
+            }
         }
 
         while (xQueueReceive(g_rx_queue, status, 0) == pdTRUE) {
@@ -606,9 +530,9 @@ void BtLinkTask(void*) {
             g_pending_us = esp_timer_get_time();
             g_pending_timeout_us = TimeoutForCommand(command);
             g_pending_reply = true;
-            ESP_LOGI(TAG, "TCP -> WROOM: %s (seq %u)", command,
+            ESP_LOGI(TAG, "SPI -> WROOM: %s (seq %u)", command,
                      static_cast<unsigned>(g_seq));
-            SendPacket(BT_LINK_MSG_COMMAND, g_seq, command);
+            SendCommandFrame(g_seq, command);
             g_last_command_tx_us = esp_timer_get_time();
             continue;
         }
@@ -627,14 +551,15 @@ void BtLinkTask(void*) {
             now - g_last_command_tx_us >= kCommandRetryGapMs * 1000 &&
             now - g_pending_us < g_pending_timeout_us) {
             g_last_command_tx_us = now;
-            SendPacket(BT_LINK_MSG_COMMAND, g_pending_seq, g_pending_command);
+            SendCommandFrame(g_pending_seq, g_pending_command);
         }
         if (g_pending_reply && now - g_pending_us > g_pending_timeout_us) {
             g_pending_reply = false;
             g_pending_command[0] = '\0';
-            web_console::Notify("[WROOM] khong nhan duoc phan hoi TCP - kiem tra WROOM/AP AI_BOT");
+            web_console::Notify(
+                "[WROOM] khong nhan duoc phan hoi SPI - kiem tra day SPI/READY");
         }
-        vTaskDelay(pdMS_TO_TICKS(50));
+        vTaskDelay(pdMS_TO_TICKS(kBusLoopMs));
     }
 }
 
@@ -646,37 +571,78 @@ void BtLink::Start() {
     }
     g_tx_queue = xQueueCreate(kQueueLen, BT_LINK_TEXT_LEN);
     g_rx_queue = xQueueCreate(kStatusQueueLen, BT_LINK_TEXT_LEN);
-    g_socket_mutex = xSemaphoreCreateMutex();
+    g_spi_mutex = xSemaphoreCreateMutex();
+    g_ready_sem = xSemaphoreCreateBinary();
     if (g_tx_queue == nullptr || g_rx_queue == nullptr ||
-        g_socket_mutex == nullptr) {
-        ESP_LOGE(TAG, "failed to create link queues/mutex");
+        g_spi_mutex == nullptr || g_ready_sem == nullptr) {
+        ESP_LOGE(TAG, "failed to create link queues/mutexes");
         return;
     }
 
-    esp_err_t err = esp_event_handler_instance_register(
-        WIFI_EVENT, ESP_EVENT_ANY_ID, OnWifiEvent, nullptr, &g_wifi_event_instance);
+    /* SPI2 master -> WROOM slave, mode 1 (xem BT_LINK_SPI_MODE trong
+     * bt_link_protocol.h). Pins khong phai IOMUX cua SPI2 (SCLK 14 != 12)
+     * -> route qua GPIO matrix. */
+    spi_bus_config_t buscfg{};
+    buscfg.mosi_io_num = BT_LINK_S3_SPI_MOSI_PIN;
+    buscfg.miso_io_num = BT_LINK_S3_SPI_MISO_PIN;
+    buscfg.sclk_io_num = BT_LINK_S3_SPI_SCK_PIN;
+    buscfg.quadwp_io_num = -1;
+    buscfg.quadhd_io_num = -1;
+    buscfg.max_transfer_sz = BT_LINK_FRAME_LEN;
+    buscfg.flags = SPICOMMON_BUSFLAG_MASTER | SPICOMMON_BUSFLAG_GPIO_PINS;
+    esp_err_t err = spi_bus_initialize(kSpiHost, &buscfg, SPI_DMA_CH_AUTO);
     if (err != ESP_OK) {
-        ESP_LOGE(TAG, "register Wi-Fi events: %s", esp_err_to_name(err));
+        ESP_LOGE(TAG, "spi_bus_initialize: %s", esp_err_to_name(err));
+    } else {
+        spi_device_interface_config_t devcfg{};
+        devcfg.clock_speed_hz = BT_LINK_SPI_CLOCK_HZ;
+        devcfg.mode = BT_LINK_SPI_MODE;
+        devcfg.spics_io_num = BT_LINK_S3_SPI_CS_PIN;
+        devcfg.cs_ena_posttrans = 3;
+        devcfg.queue_size = 3;
+        err = spi_bus_add_device(kSpiHost, &devcfg, &g_spi_dev);
+        if (err != ESP_OK) {
+            ESP_LOGE(TAG, "spi_bus_add_device: %s", esp_err_to_name(err));
+            g_spi_dev = nullptr;
+        }
+    }
+
+    /* READY input + ISR (WROOM keo high khi da arm full-duplex DMA). */
+    gpio_config_t io{};
+    io.pin_bit_mask = 1ULL << BT_LINK_S3_SPI_READY_PIN;
+    io.mode = GPIO_MODE_INPUT;
+    io.pull_up_en = GPIO_PULLUP_DISABLE;
+    io.pull_down_en = GPIO_PULLDOWN_ENABLE;
+    io.intr_type = GPIO_INTR_POSEDGE;
+    err = gpio_config(&io);
+    if (err == ESP_OK) {
+        const esp_err_t isr_err = gpio_install_isr_service(0);
+        if (isr_err != ESP_OK && isr_err != ESP_ERR_INVALID_STATE) {
+            ESP_LOGW(TAG, "gpio_install_isr_service: %s", esp_err_to_name(isr_err));
+        }
+        err = gpio_isr_handler_add(kReadyPin, ReadyIsr, nullptr);
+    }
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "READY GPIO setup: %s", esp_err_to_name(err));
+    }
+
+    /* SoftAP chi con cho web UI dien thoai (WROOM khong join Wi-Fi nua). */
+    if (!StartAccessPoint()) {
+        ESP_LOGW(TAG, "SoftAP chua san sang, se thu lai trong BtLinkTask");
+    }
+
+    g_ready = true;
+    if (xTaskCreate(BtLinkBusTask, "bt_bus", 6144, nullptr, 3,
+                    &g_bus_task) != pdPASS) {
+        ESP_LOGE(TAG, "failed to create SPI bus task");
+        g_ready = false;
         return;
     }
     if (xTaskCreate(BtLinkTask, "bt_link", 4096, nullptr, 2, &g_task) != pdPASS) {
-        ESP_LOGE(TAG, "failed to create TCP link tasks");
-        return;
-    }
-    if (xTaskCreate(BtLinkServerTask, "bt_tcp_server", 6144, nullptr, 3,
-                    &g_server_task) != pdPASS) {
-        ESP_LOGE(TAG, "failed to create TCP server task");
-        vTaskDelete(g_task);
-        g_task = nullptr;
-    }
-
-    /* Neu WiFi STA da start truoc khi handler dang ky (race do goi
-     * BtLink::Start() sau board.StartNetwork()), event STA_START da lo
-     * -> tu set g_wifi_started de BtLinkServerTask start AP ngay. */
-    wifi_mode_t mode = WIFI_MODE_NULL;
-    if (esp_wifi_get_mode(&mode) == ESP_OK && (mode & WIFI_MODE_STA) != 0) {
-        g_wifi_started = true;
-        ESP_LOGI(TAG, "Wi-Fi STA da san sang; san sang bat AP AI_BOT");
+        ESP_LOGE(TAG, "failed to create bt_link task");
+        vTaskDelete(g_bus_task);
+        g_bus_task = nullptr;
+        g_ready = false;
     }
 }
 
@@ -684,119 +650,107 @@ bool BtLink::SendPcmPacket(uint8_t type, const void* data, size_t length) {
     if ((type != BT_LINK_MSG_PCM_STOP && type != BT_LINK_MSG_OPUS_START &&
          type != BT_LINK_MSG_OPUS_DATA && type != BT_LINK_MSG_OPUS_END) ||
         length > BT_LINK_PCM_CHUNK_LEN ||
-        (length > 0 && data == nullptr) || !g_ready || g_socket_mutex == nullptr) {
+        (length > 0 && data == nullptr) || !g_ready ||
+        g_spi_mutex == nullptr || g_spi_dev == nullptr) {
         return false;
     }
 
-    /* OPUS_DATA -> UDP datagram khi da biet IP WROOM: datagram nguyen tu,
-     * khong window/ACK/retransmit/desync nhu TCP fixed-record - dung cho
-     * audio real-time tren radio chung WiFi+BT (TCP qua it byte/giay).
-     * Datagram = [seq u16 LE][Opus frame]: WROOM phat hien mat goi va chen
-     * PLC cho 1..5 frame thieu. seq tang cho MOI frame (ke ca khi sendto
-     * loi) de mot datagram bi drop hien ra dung la 1 gap.
-     * Khong can socket mutex (peer addr on dinh sau accept); EAGAIN thi bo
-     * frame - mat 1 frame 20ms tot hon stall ca stream. */
-    if (type == BT_LINK_MSG_OPUS_DATA && g_udp_ready && g_udp_socket >= 0 &&
-        length > 0) {
-        uint8_t datagram[BT_LINK_UDP_MAX_LEN];
-        const uint16_t seq = g_udp_seq.fetch_add(1, std::memory_order_relaxed);
-        datagram[0] = static_cast<uint8_t>(seq & 0xFF);
-        datagram[1] = static_cast<uint8_t>((seq >> 8) & 0xFF);
-        std::memcpy(datagram + BT_LINK_UDP_SEQ_LEN, data, length);
-        const int total = static_cast<int>(length) + BT_LINK_UDP_SEQ_LEN;
-        const int uret = sendto(g_udp_socket, datagram, total, MSG_DONTWAIT,
-                                 reinterpret_cast<const sockaddr*>(&g_udp_peer),
-                                 sizeof(g_udp_peer));
-        if (uret == total) {
-            return true;
+    uint8_t payload[BT_LINK_DATA_MAX_LEN];
+    uint16_t payload_len = 0;
+    if (type == BT_LINK_MSG_OPUS_DATA) {
+        if (length == 0) {
+            return false;
         }
-        if (uret < 0 && (errno == EAGAIN || errno == EWOULDBLOCK ||
-                         errno == ENOMEM)) {
-            /* ENOMEM (12) = lwIP het pbuf, khong the cap datagram ngay lap tuc:
-             * bo frame, stream tiep tuc (mat 1 frame 20ms tot hon stall/nhieng).
-             * Dem lai de doi chieu voi "mat" ben WROOM (xem PcmUdpDropCount). */
-            const uint32_t drops =
-                g_udp_drops.fetch_add(1, std::memory_order_relaxed) + 1;
-            if (drops % 100 == 1) {
-                ESP_LOGW(TAG, "OPUS_DATA UDP drop: tx queue day/bo nho (%u)",
-                         static_cast<unsigned>(drops));
-            }
-            return true;    /* bo frame, stream tiep tuc */
+        /* [seq u16 LE][Opus frame]: seq tang cho MOI frame (ke ca frame bi
+         * drop) de mot frame mat hien ra dung la 1 gap -> WROOM PLC. */
+        const uint16_t seq = g_opus_seq.fetch_add(1, std::memory_order_relaxed);
+        payload[0] = static_cast<uint8_t>(seq & 0xFF);
+        payload[1] = static_cast<uint8_t>((seq >> 8) & 0xFF);
+        std::memcpy(payload + BT_LINK_OPUS_SEQ_LEN, data, length);
+        payload_len = static_cast<uint16_t>(length + BT_LINK_OPUS_SEQ_LEN);
+    } else if (type == BT_LINK_MSG_OPUS_START) {
+        /* OPUS_START mo phien stream moi: WROOM dat lai baseline seq ve 0. */
+        g_opus_seq.store(0, std::memory_order_relaxed);
+        if (length > 0) {
+            std::memcpy(payload, data, length);
         }
-        ESP_LOGW(TAG, "OPUS_DATA UDP send loi: ret=%d errno=%d", uret, errno);
+        payload_len = static_cast<uint16_t>(length);
+    } else {
+        if (length != 0) {
+            return false;
+        }
+    }
+
+    /* PCM_STOP duoc goi tu task dieu khien khi nguoi dung doi bai/dung:
+     * khong duoc treo qua lau neu task stream dang gui. OPUS_DATA: cho rat
+     * ngan, bo frame thay vi xep hang gay stall. */
+    const TickType_t mutex_wait =
+        (type == BT_LINK_MSG_PCM_STOP)
+            ? pdMS_TO_TICKS(3000)
+            : (type == BT_LINK_MSG_OPUS_DATA ? pdMS_TO_TICKS(12)
+                                             : pdMS_TO_TICKS(200));
+    /* READY timeout cho OPUS_DATA: 15 ms truoc day qua ngan khi mot
+     * transaction khac (HEARTBEAT) vua chiem bus (0.84 ms SPI + xu ly
+     * STATUS + re-arm DMA) hoac WROOM dang ma hoa SBC. Boost len 25 ms
+     * de chi drop khi WROOM that su ket; frame 20 ms nen van kip. */
+    const TickType_t ready_timeout =
+        (type == BT_LINK_MSG_OPUS_DATA) ? pdMS_TO_TICKS(25)
+                                        : pdMS_TO_TICKS(200);
+    const SpiSendResult result =
+        SendSpiFrame(type, 0, payload, payload_len, mutex_wait, ready_timeout);
+    if (type == BT_LINK_MSG_OPUS_DATA) {
+        /* Danh dau audio dang chay bat ke thanh cong/that bai: bt_bus se
+         * nhin thay va khong chen HEARTBEAT giua cac frame. */
+        g_last_audio_us = esp_timer_get_time();
+    }
+    if (result == kSpiOk) {
+        return true;
+    }
+    if (result == kSpiNotReady) {
         return false;
     }
-
-    /* OPUS_START mo phien stream moi: WROOM dat lai baseline seq ve 0. */
-    if (type == BT_LINK_MSG_OPUS_START) {
-        g_udp_seq.store(0, std::memory_order_relaxed);
-    }
-
-    bt_link_packet_t pkt{};
-    pkt.magic = BT_LINK_MAGIC;
-    pkt.version = BT_LINK_VERSION;
-    pkt.type = type;
-    pkt.length = static_cast<uint16_t>(length);
-    if (length > 0) {
-        std::memcpy(pkt.data.pcm, data, length);
-    }
-
-    /* PCM_STOP duoc goi tu task UART khi nguoi dung doi bai/dung: khong duoc
-     * treo UART neu task stream dang block trong send() (giu mutex) -> cho
-     * toi da 3s, qua han thi bo (task stream se tu gui STOP sau). */
-    /* OPUS_DATA: cho mutex toi da 100 ms - neu 1 send blocking (command/
-     * status) dang giu mutex, bo frame nay thay vi xep hang gay stall.
-     * Cac loai khac giu hanh vi cu. */
-    const TickType_t mutex_wait = (type == BT_LINK_MSG_PCM_STOP)
-                                      ? pdMS_TO_TICKS(3000)
-                                      : (type == BT_LINK_MSG_OPUS_DATA)
-                                            ? pdMS_TO_TICKS(100)
-                                            : portMAX_DELAY;
-    if (xSemaphoreTake(g_socket_mutex, mutex_wait) != pdTRUE) {
-        if (type == BT_LINK_MSG_OPUS_DATA) {
-            return true;    /* bo frame, stream tiep tuc */
-        }
-        ESP_LOGW(TAG, "PCM_STOP: socket dang ban, bo qua (stream task se gui)");
+    if (result == kSpiBuildError) {
+        ESP_LOGW(TAG, "frame build failed (type=%u, len=%u)",
+                 static_cast<unsigned>(type),
+                 static_cast<unsigned>(payload_len));
         return false;
     }
-    const int socket = g_client_socket;
-    const bool sent = socket >= 0 &&
-        (type == BT_LINK_MSG_OPUS_DATA
-             ? SendOpusDataNb(socket, pkt)
-             : SendAll(socket, &pkt, sizeof(pkt)));
-    if (!sent && socket >= 0 && g_client_socket == socket) {
-        /* Socket chet (WROOM disconnect dot ngot): dong NGAY trong khi
-         * con giu mutex, nhung CHI KHI g_client_socket van la socket nay
-         * (neu WROOM da reconnect, g_client_socket la socket moi -> khong
-         * dong nham). Task khac thay g_client_socket=-1 -> fail nhanh. */
-        shutdown(socket, SHUT_RDWR);
-        close(socket);
-        g_client_socket = -1;
-        g_udp_ready = false;
-        g_heard_wroom = false;
-        g_wroom_busy = false;
-        ESP_LOGW(TAG, "Socket chet, da dong (type=%u)",
-                 static_cast<unsigned>(type));
-    }
-    xSemaphoreGive(g_socket_mutex);
-    static int s_send_fail_count = 0;
-    if (sent) {
-        s_send_fail_count = 0;
-    } else if (socket >= 0) {
-        /* Chi coi la loi khi DA co peer luc gui. Luc chua co WROOM (boot,
-         * OPUS_START som tu AudioService) thi khong co gi de gui -> im lang. */
-        if (++s_send_fail_count % 50 == 1) {
-            ESP_LOGW(TAG, "Packet send failed (type=%u, length=%u, errno=%d, count=%d)",
-                     static_cast<unsigned>(type), static_cast<unsigned>(length), errno,
-                     s_send_fail_count);
+    if (type == BT_LINK_MSG_OPUS_DATA) {
+        const uint32_t drops =
+            g_spi_drops.fetch_add(1, std::memory_order_relaxed) + 1;
+        if (drops % 100 == 1) {
+            const char* why = (result == kSpiMutexTimeout) ? "mutex ban"
+                              : (result == kSpiReadyTimeout)
+                                  ? "WROOM READY timeout"
+                                  : "tx error";
+            ESP_LOGW(TAG, "OPUS_DATA SPI drop: %s (%u)", why,
+                     static_cast<unsigned>(drops));
         }
+        return true;    /* bo frame, stream tiep tuc */
     }
-    return sent;
+    switch (result) {
+        case kSpiMutexTimeout:
+            ESP_LOGW(TAG, "SPI mutex ban, bo qua type=%u",
+                     static_cast<unsigned>(type));
+            break;
+        case kSpiReadyTimeout:
+            ESP_LOGW(TAG, "WROOM READY timeout (type=%u)",
+                     static_cast<unsigned>(type));
+            break;
+        case kSpiTxError:
+            ESP_LOGW(TAG, "SPI transmit loi (type=%u)",
+                     static_cast<unsigned>(type));
+            break;
+        default:
+            break;
+    }
+    return false;
 }
 
 bool BtLink::SendCommand(const std::string& command) {
     Start();
-    if (g_tx_queue == nullptr || command.empty() || command.size() >= BT_LINK_TEXT_LEN) {
+    if (g_tx_queue == nullptr || command.empty() ||
+        command.size() >= BT_LINK_TEXT_LEN) {
         return false;
     }
     char item[BT_LINK_TEXT_LEN];
@@ -813,7 +767,7 @@ bool BtLink::HeardWroom() {
 }
 
 bool BtLink::WroomTcpConnected() {
-    return g_client_socket >= 0;
+    return g_wroom_alive;
 }
 
 void BtLink::ResetOpusA2dpReady() {
@@ -838,5 +792,5 @@ uint32_t BtLink::ConnectionEpoch() {
 }
 
 uint32_t BtLink::PcmUdpDropCount() {
-    return g_udp_drops.load(std::memory_order_relaxed);
+    return g_spi_drops.load(std::memory_order_relaxed);
 }

@@ -145,32 +145,11 @@ namespace Lang {
         static_cast<size_t>(ogg_activation_end - ogg_activation_start)
         };
 
-        extern const char ogg_err_pin_start[] asm("_binary_err_pin_ogg_start");
-        extern const char ogg_err_pin_end[] asm("_binary_err_pin_ogg_end");
-        static const std::string_view OGG_ERR_PIN {
-        static_cast<const char*>(ogg_err_pin_start),
-        static_cast<size_t>(ogg_err_pin_end - ogg_err_pin_start)
-        };
-
-        extern const char ogg_err_reg_start[] asm("_binary_err_reg_ogg_start");
-        extern const char ogg_err_reg_end[] asm("_binary_err_reg_ogg_end");
-        static const std::string_view OGG_ERR_REG {
-        static_cast<const char*>(ogg_err_reg_start),
-        static_cast<size_t>(ogg_err_reg_end - ogg_err_reg_start)
-        };
-
         extern const char ogg_exclamation_start[] asm("_binary_exclamation_ogg_start");
         extern const char ogg_exclamation_end[] asm("_binary_exclamation_ogg_end");
         static const std::string_view OGG_EXCLAMATION {
         static_cast<const char*>(ogg_exclamation_start),
         static_cast<size_t>(ogg_exclamation_end - ogg_exclamation_start)
-        };
-
-        extern const char ogg_low_battery_start[] asm("_binary_low_battery_ogg_start");
-        extern const char ogg_low_battery_end[] asm("_binary_low_battery_ogg_end");
-        static const std::string_view OGG_LOW_BATTERY {
-        static_cast<const char*>(ogg_low_battery_start),
-        static_cast<size_t>(ogg_low_battery_end - ogg_low_battery_start)
         };
 
         extern const char ogg_popup_start[] asm("_binary_popup_ogg_start");
@@ -201,18 +180,5 @@ namespace Lang {
         static_cast<size_t>(ogg_vibration_end - ogg_vibration_start)
         };
 
-        extern const char ogg_welcome_start[] asm("_binary_welcome_ogg_start");
-        extern const char ogg_welcome_end[] asm("_binary_welcome_ogg_end");
-        static const std::string_view OGG_WELCOME {
-        static_cast<const char*>(ogg_welcome_start),
-        static_cast<size_t>(ogg_welcome_end - ogg_welcome_start)
-        };
-
-        extern const char ogg_wificonfig_start[] asm("_binary_wificonfig_ogg_start");
-        extern const char ogg_wificonfig_end[] asm("_binary_wificonfig_ogg_end");
-        static const std::string_view OGG_WIFICONFIG {
-        static_cast<const char*>(ogg_wificonfig_start),
-        static_cast<size_t>(ogg_wificonfig_end - ogg_wificonfig_start)
-        };
     }
 }

@@ -1,11 +1,5 @@
 menu "Xiaozhi Assistant"
 
-config OTA_URL
-    string "Default OTA URL"
-    default "https://api.tenclass.net/xiaozhi/ota/"
-    help
-        The application will access this URL to check for new firmwares and server address.
-
 choice
     prompt "Flash Assets"
     default FLASH_DEFAULT_ASSETS
@@ -285,6 +279,22 @@ config RECEIVE_CUSTOM_MESSAGE
     help
         Enable custom message reception, allow the device to receive custom messages from the server (preferably through the MQTT protocol)
 
+config WROOM_VOICE_BITRATE
+    int "WROOM mic-test Opus bitrate (bps)"
+    default 24000
+    range 8000 510000
+    help
+        Bitrate Opus cho duong mic test -> WROOM (OPUS_DATA qua UDP).
+        Giam bitrate = giam traffic SoftAP, giam tai radio chung STA+AP.
+        24000 du cho giong noi; qua thap se nghe gioi/nhieu.
+
+config WROOM_PCM_BITRATE
+    int "WROOM music/radio Opus bitrate (bps)"
+    default 32000
+    range 8000 510000
+    help
+        Bitrate Opus cho duong nhac/radio -> WROOM. 32000 can bang giua
+        chat luong nhac va traffic; qua thap se nghe hiss/o.
 
 
 endmenu

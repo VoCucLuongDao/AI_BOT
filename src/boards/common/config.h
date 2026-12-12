@@ -6,24 +6,26 @@
 #define AUDIO_INPUT_SAMPLE_RATE  24000
 #define AUDIO_OUTPUT_SAMPLE_RATE 24000
 
-// Audio I2S section (INMP441 microphone / Max98357 amplifier)
-#define AUDIO_I2S_GPIO_MCLK      GPIO_NUM_4  //MCLK
-#define AUDIO_I2S_GPIO_BCLK      GPIO_NUM_5  //SCK
-#define AUDIO_I2S_GPIO_DIN       GPIO_NUM_6  //DIN
-#define AUDIO_I2S_GPIO_WS        GPIO_NUM_7  //LRC
-#define AUDIO_I2S_GPIO_DOUT      GPIO_NUM_8  //DOUT
-#define AUDIO_CODEC_PA_PIN       GPIO_NUM_1  //PA
+// Audio I2S section: INMP441 (mic) va MAX98357 (loa) dung HAI bus rieng.
+#define AUDIO_I2S_GPIO_MCLK      GPIO_NUM_4  //MCLK (khong dung)
+// Bus mic INMP441 (I2S0 RX)
+#define AUDIO_I2S_GPIO_BCLK      GPIO_NUM_5  //SCK  (mic)
+#define AUDIO_I2S_GPIO_DIN       GPIO_NUM_6  //DIN  (mic)
+#define AUDIO_I2S_GPIO_WS        GPIO_NUM_7  //LRC  (mic)
+// Bus loa MAX98357 (I2S1 TX) - tach khoi mic de chay dong thoi
+#define AUDIO_I2S_GPIO_DOUT      GPIO_NUM_40 //DOUT (loa)
+#define AUDIO_CODEC_PA_PIN       GPIO_NUM_1  //PA / SD_MODE
 
-// INMP441 I2S Microphone GPIO pins
+// INMP441 I2S Microphone GPIO pins (I2S0 RX)
 #define INMP441_I2S_BCLK         GPIO_NUM_5  //SCK
 #define INMP441_I2S_WS           GPIO_NUM_7  //LRC
 #define INMP441_I2S_DIN          GPIO_NUM_6  //SD
 #define INMP441_VDD_PIN          GPIO_NUM_48 //VDD power control (optional)
 
-// Max98357 I2S Amplifier GPIO pins
-#define MAX98357_I2S_BCLK        GPIO_NUM_5  //BCLK
-#define MAX98357_I2S_WS          GPIO_NUM_7  //LRC
-#define MAX98357_I2S_DOUT        GPIO_NUM_8  //DIN
+// Max98357 I2S Amplifier GPIO pins (I2S1 TX, doc lap voi mic)
+#define MAX98357_I2S_BCLK        GPIO_NUM_38 //BCLK
+#define MAX98357_I2S_WS          GPIO_NUM_39 //LRC
+#define MAX98357_I2S_DOUT        GPIO_NUM_40 //DIN
 #define MAX98357_SD_MODE_PIN     GPIO_NUM_1  //SD_MODE (shutdown control)
 #define MAX98357_GAIN_PIN        GPIO_NUM_48 //GAIN (9dB/12dB selection)
 

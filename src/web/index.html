@@ -216,7 +216,6 @@ html{scrollbar-color:#3a4763 #0f1420;scrollbar-width:thin}
   <h2>CAI DAT HE THONG</h2>
   <select id="set-nav" style="width:100%;margin-bottom:8px">
     <option value="wifi">WiFi (STA)</option>
-    <option value="server">AI server / nhac</option>
     <option value="ble">BLE — loa Bluetooth</option>
     <option value="sys">He thong</option>
   </select>
@@ -239,25 +238,11 @@ html{scrollbar-color:#3a4763 #0f1420;scrollbar-width:thin}
     </div>
   </div>
 
-  <!-- SERVER PANEL -->
-  <div class="panel" id="p-server">
-    <div class="kv" id="srv-current"></div>
-    <div class="note" style="margin-top:4px">Server AI (OTA): lay cau hinh mqtt/websocket, tra loi hoi dap, tin tuc va truyen.</div>
-    <input id="srv-ota-url" placeholder="http://IP:8003/xiaozhi/ota/" style="width:100%;margin-top:6px">
-    <div class="note" style="margin-top:4px">Server nhac: API /stream_pcm?song=&amp;artist= (JSON: artist,title,audio_url,...).</div>
-    <input id="srv-music-url" placeholder="http://IP:5005" style="width:100%;margin-top:6px">
-    <div class="row" style="margin-top:6px">
-      <button class="primary" id="btn-srv-save">Luu &amp; Khoi dong lai</button>
-      <button id="btn-srv-clear">Mac dinh</button>
-    </div>
-    <div class="note" style="margin-top:8px">De trong = dung mac dinh. OTA: server xiaozhi self-hosted (mac dinh port 8003) co the chay tai Viet Nam voi ASR/LLM/TTS tieng Viet. Nhac: server phai tra JSON cung dinh dang voi server goc.</div>
-  </div>
-
   <!-- BLE PANEL -->
   <div class="panel" id="p-ble">
     <div class="row">
       <span>A2DP: <span class="badge" id="ble-a2dp">-</span></span>
-      <span>WROOM TCP: <span class="badge" id="ble-tcp">-</span></span>
+      <span>WROOM link: <span class="badge" id="ble-tcp">-</span></span>
       <span class="kv" id="ble-pending"></span>
     </div>
     <div class="row" style="margin-top:8px">
@@ -289,13 +274,12 @@ html{scrollbar-color:#3a4763 #0f1420;scrollbar-width:thin}
       <div class="kv">KET NOI</div>
       <div class="status-item"><span>Tren WiFi</span><span class="badge" id="b-wifi">-</span></div>
       <div class="status-item"><span>Ten AP</span><span class="badge" id="b-ap">-</span></div>
-      <div class="status-item"><span>BLE TCP</span><span class="badge" id="b-tcp">-</span></div>
+      <div class="status-item"><span>Link WROOM</span><span class="badge" id="b-tcp">-</span></div>
     </div>
     <div class="status-col">
       <div class="kv">THIET BI</div>
       <div class="status-item"><span>Loa</span><span class="badge" id="b-spk">-</span></div>
       <div class="status-item"><span>Mic</span><span class="badge" id="b-mic">-</span></div>
-      <div class="status-item"><span>AI server</span><span class="badge" id="b-ai">-</span></div>
     </div>
     <div class="status-col">
       <div class="kv">NETWORK</div>
@@ -431,6 +415,22 @@ async function wcmd(cmd) {
   const res = await api('/api/wroom', 'POST', { cmd: cmd.trim() });
   if (!res.ok) alert(res.error || 'Loi gui lenh WROOM');
   return res;
+}
+
+/* Yeu cau WROOM in danh sach thiet bi BT da biet ('devices' - khong quet
+ * lai, chi doc cache NVS + ket qua scan gan nhat). Ket qua chay ve qua
+ * dong chat -> parseBleFromWroom -> scanBleDevs -> OUTPUT > BLE. */
+let lastBleDevicesQuery = 0;
+function refreshBleDevices() {
+  const bt = lastState && lastState.bt;
+  const now = Date.now();
+  /* Toi da 1 lan/60 s: 'devices' chi doc cache WROOM, re goi theo poll
+   * cung duoc nhung thua. */
+  if (bt && bt.tcp && now - lastBleDevicesQuery > 60000) {
+    lastBleDevicesQuery = now;
+    /* fire-and-forget: khong dung wcmd() vi no alert khi queue day. */
+    api('/api/wroom', 'POST', { cmd: 'devices' });
+  }
 }
 
 function setWroomMp3TestActive(active) {
@@ -781,7 +781,10 @@ function parseBleFromWroom(text) {
       changed = true;
     }
   });
-  if (changed) renderBleScan();
+  if (changed) {
+    renderBleScan();
+    renderBleSaved();   /* OUTPUT > BLE hien them thiet bi WROOM bao ve */
+  }
 }
 
 function finishBleScan(message) {
@@ -881,8 +884,10 @@ function renderBleScan() {
 }
 
 /* Mot dong "thiet bi da luu" dung chung cho CAI DAT > BLE va OUTPUT > BLE
- * (cung du lieu st.ble.saved, cung hanh vi Connect/Disconnect/xoa). */
-function buildBleSavedRow(name, isConnected) {
+ * (cung du lieu st.ble.saved, cung hanh vi Connect/Disconnect/xoa).
+ * `arg` = tham so gui trong lenh "connect" toi WROOM (so thu tu khi thiet
+ * bi lay tu ket qua quet, mac dinh = ten). */
+function buildBleSavedRow(name, isConnected, arg, removable) {
   const row = document.createElement('div');
   row.className = 'net-item';
   if (isConnected) row.classList.add('connected');
@@ -909,26 +914,31 @@ function buildBleSavedRow(name, isConnected) {
       e.stopPropagation();
       /* Khong mat khau: WROOM do ten. */
       if (!wroomDisconnectPending && !bleConnectPendingName) {
-        bleconnect(name, name);
+        bleconnect(name, arg || name);
       }
     });
   }
 
-  const xb = document.createElement('button');
-  xb.className = 'xbtn';
-  xb.textContent = 'x';
-  xb.addEventListener('click', async e => {
-    e.stopPropagation();
-    if (!confirm('Xoa ' + name + ' khoi danh sach?')) return;
-    const res = await api('/api/ble/remove', 'POST', { name });
-    if (!res.ok) {
-      alert(res.error || 'Khong xoa duoc thiet bi BLE');
-      return;
-    }
-    refresh();
-  });
-
-  row.append(nm, btn, xb);
+  /* removable=false: thiet bi lay tu ket qua quet WROOM, khong co trong
+   * ble.saved -> an nut xoa (xoa se bao loi 404). */
+  if (removable !== false) {
+    const xb = document.createElement('button');
+    xb.className = 'xbtn';
+    xb.textContent = 'x';
+    xb.addEventListener('click', async e => {
+      e.stopPropagation();
+      if (!confirm('Xoa ' + name + ' khoi danh sach?')) return;
+      const res = await api('/api/ble/remove', 'POST', { name });
+      if (!res.ok) {
+        alert(res.error || 'Khong xoa duoc thiet bi BLE');
+        return;
+      }
+      refresh();
+    });
+    row.append(nm, btn, xb);
+  } else {
+    row.append(nm, btn);
+  }
   return row;
 }
 
@@ -938,11 +948,21 @@ function renderBleSaved(bleState) {
   const a2dpOn = !wroomDisconnectPending && !!(lastState && lastState.bt && lastState.bt.a2dp);
   const curName = bleConnectedName();
 
-  /* Cung danh sach hien o 2 noi: CAI DAT > BLE va OUTPUT > BLE. */
+  /* CAI DAT > BLE: toan bo thiet bi da luu. OUTPUT > BLE: chi 1 thiet bi -
+   * dang ket noi thi hien thiet bi do, khong thi thiet bi ket noi gan nhat
+   * (ble.saved sap xep moi nhat len dau). */
   ['ble-saved-list', 'ble-output-list'].forEach(id => {
     const box = $(id);
     if (!box) return;
     box.innerHTML = '';
+    if (id === 'ble-output-list') {
+      const only = (a2dpOn && curName) ? curName : saved[0];
+      if (only) {
+        box.appendChild(buildBleSavedRow(
+          only, a2dpOn && curName === only));
+      }
+      return;
+    }
     saved.forEach(name => {
       box.appendChild(buildBleSavedRow(name, a2dpOn && curName === name));
     });
@@ -1087,7 +1107,7 @@ async function blescan() {
 
   if (bleScanTimer !== null) clearTimeout(bleScanTimer);
   bleScanTimer = setTimeout(() => {
-    finishBleScan('Qua thoi gian cho ket qua. Kiem tra TCP WROOM roi thu lai.');
+    finishBleScan('Qua thoi gian cho ket qua. Kiem tra link SPI/UART WROOM roi thu lai.');
   }, 55000);
 
   const res = await api('/api/ble/scan', 'POST', {});
@@ -1134,6 +1154,7 @@ document.querySelectorAll('.output-type-btn').forEach(btn => {
   btn.addEventListener('click', () => {
     showOutputPanel(btn.dataset.type);
     applyAudio({ output: btn.dataset.type });
+    if (btn.dataset.type === 'ble') refreshBleDevices();
   });
 });
 
@@ -1269,21 +1290,6 @@ function updateState(st) {
       '/" target="_blank">' + apIp + '</a></b>';
   }
 
-  /* ----- AI server (OTA override) + music server ----- */
-  if (st.server) {
-    const otaUrl = st.server.ota_url || '';
-    const musicUrl = st.server.music_url || '';
-    $('srv-current').textContent = 'OTA URL: ' + (otaUrl || '(mac dinh)') +
-      '  |  Nhac: ' + (musicUrl || '(mac dinh)');
-    /* Khong ghi de o input khi user dang go. */
-    if (document.activeElement !== $('srv-ota-url')) {
-      $('srv-ota-url').value = otaUrl;
-    }
-    if (document.activeElement !== $('srv-music-url')) {
-      $('srv-music-url').value = musicUrl;
-    }
-  }
-
   const host = (st.mdns && st.mdns.hostname) ? st.mdns.hostname : 'ai_bot';
   $('mdns-info').innerHTML = 'mDNS: <b><a href="http://' + host +
     '.local/" target="_blank">' + host + '.local</a></b>';
@@ -1300,13 +1306,11 @@ function updateState(st) {
 
   /* OUTPUT panel: danh sach thiet bi da luu duoc ve o renderBleSaved()
    * (cung du lieu voi CAI DAT > BLE), khong con dong "lan ket noi gan nhat". */
+  const aiAvailable = !!(st.ai_ready && st.wifi && st.wifi.connected);
 
   /* ----- Audio path ----- */
   setBadge('b-mic', (st.mic && st.mic.active) ? 'ON' : 'OFF',
            (st.mic && st.mic.active) ? 'on' : 'off');
-  const aiAvailable = !!(st.ai_ready && st.wifi && st.wifi.connected);
-  setBadge('b-ai', aiAvailable ? 'READY' : 'WAIT',
-           aiAvailable ? 'on' : 'mid');
   setBadge('b-pcm', st.pcm_stream ? 'ON' : 'OFF', st.pcm_stream ? 'on' : 'off');
 
   /* Duong audio that trong codec: input/output cua /api/state. */
@@ -1363,6 +1367,7 @@ function updateState(st) {
       renderBleScan();
     }
   }
+  refreshBleDevices();   /* tu cap nhat danh sach thiet bi WROOM biet */
 
   /* ----- WROOM control panel: chi bat khi A2DP noi that ----- */
   const wroomControls = $('wroom-controls');
@@ -1412,25 +1417,6 @@ $('btn-wifi-back').addEventListener('click', () => setWifiView('saved'));
 $('btn-wifi-connect-save').addEventListener('click', wificonnectandsave);
 $('btn-wifi-cancel').addEventListener('click', closeWifiDetail);
 
-$('btn-srv-save').addEventListener('click', async () => {
-  const url = $('srv-ota-url').value.trim();
-  const music = $('srv-music-url').value.trim();
-  if (url && !/^https?:\/\//.test(url)) {
-    alert('OTA URL phai bat dau http:// hoac https://');
-    return;
-  }
-  if (music && !/^https?:\/\//.test(music)) {
-    alert('Music URL phai bat dau http:// hoac https://');
-    return;
-  }
-  await api('/api/server', 'POST', { ota_url: url, music_url: music });
-});
-$('btn-srv-clear').addEventListener('click', async () => {
-  $('srv-ota-url').value = '';
-  $('srv-music-url').value = '';
-  await api('/api/server', 'POST', { ota_url: '', music_url: '' });
-});
-
 $('btn-ble-scan').addEventListener('click', blescan);
 $('btn-ble-back').addEventListener('click', async () => {
   /* Yeucau WROOM gui danh sach thiet bi da luu, roi moi hien view saved */
@@ -1474,6 +1460,9 @@ $('set-nav').addEventListener('change', e => {
  * nao co class .on nen khu CAI DAT trong tron (thieu ca nut Quet WiFi). */
 $('p-' + $('set-nav').value).classList.add('on');
 refresh();
+/* OUTPUT > BLE: xin WROOM in danh sach thiet bi no biet (da luu NVS +
+ * cache quet) de list day du hon ble.saved cua S3. */
+refreshBleDevices();
 initViz();
 setInterval(pollMicSignal, 100);
 

@@ -47,7 +47,7 @@ class AudioCodec;
 #define AUDIO_BUF_MAX_SIZE          (256 * 1024)
 
 /** Minimum buffered data before playback starts -- HTTP streams */
-#define AUDIO_BUF_MIN_SIZE          (32 * 1024)
+#define AUDIO_BUF_MIN_SIZE          (16 * 1024)
 
 /** Minimum buffered data before playback starts -- local file */
 #define AUDIO_FILE_BUF_MIN_SIZE     (8 * 1024)
@@ -64,8 +64,10 @@ class AudioCodec;
 /** Default PCM output buffer (enough for 1 MP3 frame: 1152*2ch*2B) */
 #define AUDIO_PCM_OUT_BUF_SIZE      4608
 
-/** Stack size for the source (download / file-read) task (bytes) */
-#define AUDIO_SOURCE_TASK_STACK     (8 * 1024)
+/** Stack size for the source (download / file-read) task (bytes).
+ *  12 KB: duong HLS (m3u8 -> .ts demux) goi HTTP+DNS+std::string sau hon
+ *  stream thuong, 8 KB da bi stack overflow trong task stream_src. */
+#define AUDIO_SOURCE_TASK_STACK     (12 * 1024)
 
 /** Stack size for the playback task (bytes) */
 #define AUDIO_PLAY_TASK_STACK       (6 * 1024)
@@ -282,6 +284,12 @@ private:
     void PlayLoop();
     void PlayLoopCompressed();
     void PlayLoopWav();
+
+    /* ---- HLS (m3u8) source: playlist -> .ts segments -> ADTS -> decoder ----
+     * Cac dai VOV chi con HLS (audio-lss.vov.vn, plain HTTP). Nap playlist,
+     * tai tung segment .ts, demux lay ADTS AAC day vao buffer giong stream
+     * thuong. Chi ho tro AAC/ADTS (stream_type 0x0F). */
+    void HlsSourceLoop(const std::string& source);
 
     /* ---- PCM output helper (shared between compressed & WAV paths) ---- */
     void OutputPcmFrame(int16_t* pcm_in, int total_samples, int channels,

@@ -41,12 +41,7 @@ Ota::~Ota() {
 }
 
 std::string Ota::GetCheckVersionUrl() {
-    Settings settings("wifi", false);
-    std::string url = settings.GetString("ota_url");
-    if (url.empty()) {
-        url = CONFIG_OTA_URL;
-    }
-    return url;
+    return DEFAULT_OTA_URL;
 }
 
 std::unique_ptr<Http> Ota::SetupHttp() {
@@ -201,7 +196,7 @@ bool Ota::CheckVersion(std::string& url) {
 
     if (url.length() == 0) {
         url = GetCheckVersionUrl();
-        if (url == CONFIG_OTA_URL) {
+        if (url == DEFAULT_OTA_URL) {
             ESP_LOGI(TAG, "Check version URL is using default: %s - canceling check", url.c_str());
             return true;
         }
@@ -237,7 +232,7 @@ bool Ota::CheckVersion(std::string& url) {
     // Response: { "firmware": { "version": "1.0.0", "url": "http://", "force": 0 } }
     // Parse the JSON response and check if the version is newer
     // If it is, set has_new_version_ to true and store the new version and URL
-    if (url != CONFIG_OTA_URL) {
+    if (url != DEFAULT_OTA_URL) {
         ESP_LOGI(TAG, "JSON response  %s", data.c_str());
     }
     cJSON *root = cJSON_Parse(data.c_str());
@@ -339,7 +334,7 @@ bool Ota::CheckVersion(std::string& url) {
 
     has_new_version_ = false;
     cJSON *firmware = cJSON_GetObjectItem(root, "firmware");
-    if (url != CONFIG_OTA_URL && cJSON_IsObject(firmware)) {
+    if (url != DEFAULT_OTA_URL && cJSON_IsObject(firmware)) {
         cJSON *version = cJSON_GetObjectItem(firmware, "version");
         if (cJSON_IsString(version)) {
             firmware_version_ = version->valuestring;

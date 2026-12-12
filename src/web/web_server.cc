@@ -29,7 +29,6 @@
 #include "ai_bot_dns.h"
 #include "ota_server.h"
 #include "s3_pcm_streamer.h"
-#include "settings.h"
 #include "ssid_manager.h"
 #include "system_info.h"
 #include "web_console.h"
@@ -275,17 +274,6 @@ cJSON* BuildStateJson() {
 
     cJSON_AddBoolToObject(root, "pcm_stream", S3PcmStreamer::IsActive());
 
-    /* AI server override: NVS wifi/ota_url. Rong = OTA mac dinh
-     * (api.tenclass.net). Gia tri custom duoc CheckVersion("") doc qua
-     * Ota::GetCheckVersionUrl() -> response mqtt/websocket ghi de config.
-     * music_url: server nhac rieng (API /stream_pcm), rong = DEFAULT_MUSIC_URL. */
-    cJSON* srv = cJSON_CreateObject();
-    cJSON_AddStringToObject(srv, "ota_url",
-                            Settings("wifi", false).GetString("ota_url").c_str());
-    cJSON_AddStringToObject(srv, "music_url",
-                            Settings("wifi", false).GetString("music_url").c_str());
-    cJSON_AddItemToObject(root, "server", srv);
-
     AddChatJson(root);
     return root;
 }
@@ -359,7 +347,7 @@ esp_err_t HandleMic(httpd_req_t* req) {
     {
         char line[BT_LINK_TEXT_LEN];
         snprintf(line, sizeof(line),
-                 "Mic %s | wroom tcp=%d a2dp=%d epoch=%u peer=%s",
+                 "Mic %s | wroom link=%d a2dp=%d epoch=%u peer=%s",
                  enable ? "ON" : "OFF", BtLink::IsReady() ? 1 : 0,
                  BtLink::A2dpConnected() ? 1 : 0,
                  (unsigned)BtLink::ConnectionEpoch(),
@@ -546,70 +534,6 @@ esp_err_t HandleWifiSave(httpd_req_t* req) {
     g_manual_disconnect = false;
     SsidManager::GetInstance().AddSsid(ssid, password);
     web_console::Notify("da luu WiFi '" + ssid + "' vao NVS - khoi dong lai...");
-
-    auto* app = &Application::GetInstance();
-    app->Schedule([app]() { app->Reboot(); });
-
-    cJSON* root = cJSON_CreateObject();
-    cJSON_AddBoolToObject(root, "ok", true);
-    cJSON_AddStringToObject(root, "message", "saved, rebooting");
-    return SendJson(req, root);
-}
-
-/* POST /api/server {"ota_url": "...", "music_url": "..."} - doi server AI
- * (OTA) va server nhac (API /stream_pcm) sang server khac, vd server
- * xiaozhi self-hosted + dich vu nhac tai Viet Nam. Gia tri rong = xoa
- * override, ve mac dinh. Ghi NVS roi reboot giong HandleWifiSave.
- * music_url chi bi ghi khi co trong JSON (client cu khong gui -> giu nguyen). */
-esp_err_t HandleServerSave(httpd_req_t* req) {
-    if (GuardApOnly(req) != ESP_OK) return ESP_OK;
-    cJSON* body = ParseBody(req);
-    if (body == nullptr) {
-        return SendError(req, 400, "bad json");
-    }
-    const std::string ota_url = Trim(JsonStr(body, "ota_url"));
-    const bool have_music = cJSON_GetObjectItem(body, "music_url") != nullptr;
-    const std::string music_url = Trim(JsonStr(body, "music_url"));
-    cJSON_Delete(body);
-
-    if (ota_url.size() > 200 ||
-        (!ota_url.empty() &&
-         ota_url.rfind("http://", 0) != 0 &&
-         ota_url.rfind("https://", 0) != 0)) {
-        return SendError(req, 400,
-                         "ota_url phai bat dau http:// hoac https:// (rong = mac dinh)");
-    }
-    if (music_url.size() > 200 ||
-        (!music_url.empty() &&
-         music_url.rfind("http://", 0) != 0 &&
-         music_url.rfind("https://", 0) != 0)) {
-        return SendError(req, 400,
-                         "music_url phai bat dau http:// hoac https:// (rong = mac dinh)");
-    }
-
-    {
-        Settings settings("wifi", true);
-        if (ota_url.empty()) {
-            settings.EraseKey("ota_url");
-        } else {
-            settings.SetString("ota_url", ota_url);
-        }
-        if (have_music) {
-            if (music_url.empty()) {
-                settings.EraseKey("music_url");
-            } else {
-                settings.SetString("music_url", music_url);
-            }
-        }
-    }
-    web_console::Notify(ota_url.empty()
-        ? "AI server: da ve OTA mac dinh, khoi dong lai..."
-        : "AI server OTA: " + ota_url + " - khoi dong lai...");
-    if (have_music) {
-        web_console::Notify(music_url.empty()
-            ? "Nhac: da ve server mac dinh"
-            : "Nhac: server " + music_url);
-    }
 
     auto* app = &Application::GetInstance();
     app->Schedule([app]() { app->Reboot(); });
@@ -821,18 +745,20 @@ esp_err_t HandleWroom(httpd_req_t* req) {
     }
 
     if (!BtLink::IsReady()) {
-        return SendError(req, 503, "Wi-Fi/TCP chua san sang (S3 chua bat AP)");
+        return SendError(req, 503, "Link SPI chua san sang");
     }
     if (!BtLink::WroomTcpConnected()) {
-        return SendError(req, 503, "WROOM chua ket noi TCP voi S3");
+        return SendError(req, 503, "WROOM chua ket noi SPI voi S3");
     }
     if (Lower(cmd) == "test-mp3") {
         auto& app = Application::GetInstance();
         /* Chi dung mic test (neu dang chay); KHONG tat mic - neu tat thi
          * sau khi test loa nguoi dung khong con danh thuc duoc AI bang
          * giong noi. Mic o idle chi chay wake word, khong stream sang WROOM
-         * nen khong xung dot voi MP3 test. */
+         * nen khong xung dot voi MP3 test. Dung luon radio/nhac dang phat
+         * de PushPcm khong mo lai stream trong luc WROOM test MP3. */
         app.SetMicTestEnabled(false);
+        app.StopAllMedia();
     }
     if (S3PcmStreamer::IsActive()) {
         const std::string lower = Lower(cmd);
@@ -842,6 +768,21 @@ esp_err_t HandleWroom(httpd_req_t* req) {
             verb == "off" || verb == "connect" || verb == "cm02" ||
             verb == "scan" || verb == "cm01" || verb == "test-mp3") {
             S3PcmStreamer::Stop();
+        }
+        /* "stop"/"off"/"disconnect" ma nguon radio con chay thi
+         * PushPcm se mo stream moi ngay -> am thanh khong ngung that su.
+         * Dung luon media playback. */
+        if (verb == "stop" || verb == "off" || verb == "disconnect") {
+            Application::GetInstance().StopAllMedia();
+        }
+    } else {
+        /* Streamer dang tat nhung radio co the van stream nguon:
+         * lenh stop van phai dung duoc player. */
+        const std::string lower = Lower(cmd);
+        const size_t sep = lower.find_first_of(" \t");
+        const std::string verb = lower.substr(0, sep);
+        if (verb == "stop" || verb == "off" || verb == "disconnect") {
+            Application::GetInstance().StopAllMedia();
         }
     }
     if (!BtLink::SendCommand(cmd)) {
@@ -876,10 +817,10 @@ esp_err_t HandleBleConnect(httpd_req_t* req) {
         return SendError(req, 400, "thieu name de luu sau khi ket noi");
     }
     if (!BtLink::IsReady()) {
-        return SendError(req, 503, "Wi-Fi/TCP chua san sang (S3 chua bat AP)");
+        return SendError(req, 503, "Link SPI chua san sang");
     }
     if (!BtLink::WroomTcpConnected()) {
-        return SendError(req, 503, "WROOM chua ket noi TCP voi S3");
+        return SendError(req, 503, "WROOM chua ket noi SPI voi S3");
     }
     if (S3PcmStreamer::IsActive()) {
         S3PcmStreamer::Stop();
@@ -899,7 +840,7 @@ esp_err_t HandleBleConnect(httpd_req_t* req) {
 esp_err_t HandleBleScan(httpd_req_t* req) {
     if (GuardApOnly(req) != ESP_OK) return ESP_OK;
     if (!BtLink::IsReady() || !BtLink::WroomTcpConnected()) {
-        return SendError(req, 503, "WROOM chua ket noi TCP voi S3");
+        return SendError(req, 503, "WROOM chua ket noi SPI voi S3");
     }
     if (!BtLink::SendCommand("scan")) {
         return SendError(req, 503, "khong gui duoc - hang doi day, thu lai");
@@ -914,7 +855,7 @@ esp_err_t HandleBleScan(httpd_req_t* req) {
 esp_err_t HandleBleDisconnect(httpd_req_t* req) {
     if (GuardApOnly(req) != ESP_OK) return ESP_OK;
     if (!BtLink::IsReady() || !BtLink::WroomTcpConnected()) {
-        return SendError(req, 503, "WROOM chua ket noi TCP voi S3");
+        return SendError(req, 503, "WROOM chua ket noi SPI voi S3");
     }
     if (!BtLink::SendCommand("disconnect")) {
         return SendError(req, 503, "khong gui duoc - hang doi day, thu lai");
@@ -952,10 +893,10 @@ esp_err_t HandleBleClear(httpd_req_t* req) {
 esp_err_t HandleBleList(httpd_req_t* req) {
     if (GuardApOnly(req) != ESP_OK) return ESP_OK;
     if (!BtLink::IsReady() || !BtLink::WroomTcpConnected()) {
-        return SendError(req, 503, "WROOM chua ket noi TCP voi S3");
+        return SendError(req, 503, "WROOM chua ket noi SPI voi S3");
     }
     /* Gui lenh 'list' toi WROOM de yeu cau danh sach thiet bi da luu.
-     * WROOM tra ve qua TCP, state cap nhat qua SSE, renderBleSaved hien thi. */
+     * WROOM tra ve qua SPI, state cap nhat qua SSE, renderBleSaved hien thi. */
     if (!BtLink::SendCommand("list")) {
         return SendError(req, 503, "khong gui duoc - hang doi day, thu lai");
     }
@@ -1148,7 +1089,6 @@ const httpd_uri_t kRoutes[] = {
     { .uri = "/api/wifi/disconnect", .method = HTTP_POST, .handler = HandleWifiDisconnect },
     { .uri = "/api/wifi/remove",     .method = HTTP_POST, .handler = HandleWifiRemove },
     { .uri = "/api/wifi/clear",      .method = HTTP_POST, .handler = HandleWifiClear },
-    { .uri = "/api/server",          .method = HTTP_POST, .handler = HandleServerSave },
     { .uri = "/api/ble/connect",     .method = HTTP_POST, .handler = HandleBleConnect },
     { .uri = "/api/ble/scan",        .method = HTTP_POST, .handler = HandleBleScan },
     { .uri = "/api/ble/list",        .method = HTTP_POST, .handler = HandleBleList },

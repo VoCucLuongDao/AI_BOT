@@ -14,6 +14,10 @@
 #include <esp_heap_caps.h>
 #include <esp_timer.h>
 #include <cstring>
+#include <cstdlib>
+#include <vector>
+#include <string>
+#include <functional>
 #include <algorithm>
 #include <cmath>
 
@@ -98,6 +102,23 @@ bool AudioStreamPlayer::StartStream(const std::string& source, AudioDecoderType 
 
     /* Stop previous session */
     StopStream();
+
+    /* Task cu co the van dang block trong http->Read/Open (toi da ~timeout
+     * HttpClient). Chi tao task moi khi handle da clear: neu tao chong len
+     * task cu thi 2 task cung ghi vao audio_buffer_ va task cu chay tren
+     * stack bi StopStream giai phong -> crash. Cho co han; qua han that
+     * bai thay vi chay de. */
+    for (int i = 0; i < 200 &&
+            (source_task_handle_ != nullptr || play_task_handle_ != nullptr);
+         ++i) {
+        vTaskDelay(pdMS_TO_TICKS(100));
+    }
+    if (source_task_handle_ != nullptr || play_task_handle_ != nullptr) {
+        ESP_LOGE(TAG, "Task stream cu chua thoat han; tu choi bat dau stream moi");
+        is_source_active_ = false;
+        is_playing_       = false;
+        return false;
+    }
 
     SetPlayerState(AudioPlayerState::Loading);
 
@@ -220,7 +241,12 @@ bool AudioStreamPlayer::StopStream()
     if (buffer_data_sem_)  xSemaphoreGive(buffer_data_sem_);
     if (buffer_space_sem_) xSemaphoreGive(buffer_space_sem_);
 
-    /* Wait for source task */
+    /* Wait for source task. Task co the con block trong http->Read/Open
+     * (timeout HttpClient) nen co the qua 5 s moi chet. CHI giai phong
+     * stack/buffer khi task da xac nhan thoat (handle==nullptr): giai phong
+     * som = task song chay tren stack da free -> crash. Neu con song thi
+     * giu nguyen cap phat; StartStream se cho handle clear truoc khi tai
+     * dung lai (alloc ben duoi chi khi == nullptr). */
     if (source_task_handle_) {
         for (int i = 0; i < 50 && source_task_handle_; ++i) {
             xSemaphoreGive(buffer_space_sem_);
@@ -228,17 +254,20 @@ bool AudioStreamPlayer::StopStream()
             if (source_task_handle_ == nullptr) break;
             if (eTaskGetState(source_task_handle_) == eDeleted) break;
         }
-        source_task_handle_ = nullptr;
+        if (source_task_handle_ == nullptr) {
 #if AUDIO_STREAM_STATIC_TASK_CREATION == 1
-        if (source_task_buffer_) {
-            heap_caps_free(source_task_buffer_);
-            source_task_buffer_ = nullptr;
-        }
-        if (source_task_stack_) {
-            heap_caps_free(source_task_stack_);
-            source_task_stack_ = nullptr;
-        }
+            if (source_task_buffer_) {
+                heap_caps_free(source_task_buffer_);
+                source_task_buffer_ = nullptr;
+            }
+            if (source_task_stack_) {
+                heap_caps_free(source_task_stack_);
+                source_task_stack_ = nullptr;
+            }
 #endif
+        } else {
+            ESP_LOGW(TAG, "Source task van song sau 5s; giu stack, cho start sau");
+        }
     }
 
     /* Wait for play task */
@@ -250,17 +279,20 @@ bool AudioStreamPlayer::StopStream()
             if (play_task_handle_ == nullptr) break;
             if (eTaskGetState(play_task_handle_) == eDeleted) break;
         }
-        play_task_handle_ = nullptr;
+        if (play_task_handle_ == nullptr) {
 #if AUDIO_STREAM_STATIC_TASK_CREATION == 1
-        if (play_task_buffer_) {
-            heap_caps_free(play_task_buffer_);
-            play_task_buffer_ = nullptr;
-        }
-        if (play_task_stack_) {
-            heap_caps_free(play_task_stack_);
-            play_task_stack_ = nullptr;
-        }
+            if (play_task_buffer_) {
+                heap_caps_free(play_task_buffer_);
+                play_task_buffer_ = nullptr;
+            }
+            if (play_task_stack_) {
+                heap_caps_free(play_task_stack_);
+                play_task_stack_ = nullptr;
+            }
 #endif
+        } else {
+            ESP_LOGW(TAG, "Play task van song sau 5s; giu stack, cho start sau");
+        }
     }
 
     ClearAudioBuffer();
@@ -346,8 +378,20 @@ void AudioStreamPlayer::SourceDataLoop(const std::string& source)
         return;
     }
 
+    /* HLS (m3u8): playlist -> segment .ts -> demux ADTS. Cac dai VOV
+     * (VOV3/VOV5...) chi con HLS; source nay doc plain HTTP nen khong
+     * ton TLS/mbedTLS (~40 KB internal RAM) nhu duong https cu. */
+    if (source.find(".m3u8") != std::string::npos) {
+        HlsSourceLoop(source);
+        return;
+    }
+
     auto network = Board::GetInstance().GetNetwork();
     auto http = network->CreateHttp(0);
+    /* Timeout 10 s thay vi mac dinh 30 s: Read block ngan hon -> source
+     * task thoat nhanh hon khi StopStream, va radio phat hien dut som hon
+     * de reconnect (buffer audio_buffer_ 256 KB du hap thu vai giay). */
+    http->SetTimeout(10000);
 
     http->SetHeader("User-Agent", "ESP32-Music-Player/1.0");
     http->SetHeader("Accept", "*/*");
@@ -453,6 +497,436 @@ void AudioStreamPlayer::SourceDataLoop(const std::string& source)
     http->Close();
 
     ESP_LOGI(TAG, "HTTP source finished. Total: %zu bytes", total);
+}
+
+/* ================================================================== */
+/*  HLS source -- m3u8 playlist + MPEG-TS demux (ADTS AAC only)       */
+/* ================================================================== */
+
+namespace {
+
+/* GET toan bo body vao string (playlist chi vai KB). */
+bool HlsHttpGetAll(const std::string& url, std::string& out, int timeout_ms)
+{
+    auto network = Board::GetInstance().GetNetwork();
+    auto http = network->CreateHttp(0);
+    http->SetTimeout(timeout_ms);
+    http->SetHeader("User-Agent", "ESP32-Music-Player/1.0");
+    http->SetHeader("Accept", "*/*");
+    if (!http->Open("GET", url)) {
+        ESP_LOGW("HLS", "connect fail: %s", url.c_str());
+        return false;
+    }
+    if (http->GetStatusCode() != 200) {
+        ESP_LOGW("HLS", "HTTP %d: %s", http->GetStatusCode(), url.c_str());
+        http->Close();
+        return false;
+    }
+    char buf[2048];
+    out.clear();
+    out.reserve(16384);
+    bool clean_eof = false;
+    for (;;) {
+        int n = http->Read(buf, sizeof(buf));
+        if (n == 0) { clean_eof = true; break; }
+        if (n < 0) break;  /* timeout/loi -> fail, playlist se retry */
+        out.append(buf, (size_t)n);
+        if (out.size() > 65536) break;  /* playlist khong bao gio lon the */
+    }
+    http->Close();
+    return clean_eof && !out.empty();
+}
+
+/* Resolve URI tuong doi trong playlist theo base URL. */
+std::string HlsResolveUrl(const std::string& base, const std::string& ref)
+{
+    if (ref.rfind("http://", 0) == 0 || ref.rfind("https://", 0) == 0) return ref;
+    if (ref.find("..") != std::string::npos) {
+        ESP_LOGW("HLS", "bo qua ref co '..': %s", ref.c_str());
+        return "";
+    }
+    size_t scheme = base.find("://");
+    size_t host_end = base.find('/', scheme == std::string::npos ? 0 : scheme + 3);
+    std::string root = (host_end == std::string::npos) ? base : base.substr(0, host_end);
+    if (ref.empty()) return base;
+    if (ref[0] == '/') return root + ref;
+    size_t slash = base.find_last_of('/');
+    std::string dir = (slash == std::string::npos) ? root + "/" : base.substr(0, slash + 1);
+    return dir + ref;
+}
+
+struct HlsPlaylist {
+    int media_sequence = 0;
+    int target_duration = 2;
+    bool endlist = false;
+    bool is_master = false;
+    std::string first_variant;
+    struct Seg { int seq; std::string url; };
+    std::vector<Seg> segments;
+};
+
+bool HlsParsePlaylist(const std::string& text, const std::string& base, HlsPlaylist& pl)
+{
+    pl = HlsPlaylist();
+    bool expect_uri = false;
+    int seq = -1;
+    size_t pos = 0;
+    while (pos < text.size()) {
+        size_t eol = text.find('\n', pos);
+        std::string line = text.substr(pos, eol == std::string::npos ? std::string::npos : eol - pos);
+        while (!line.empty() && (line.back() == '\r' || line.back() == ' ' || line.back() == '\t'))
+            line.pop_back();
+        size_t b = line.find_first_not_of(" \t");
+        if (b != std::string::npos) line = line.substr(b);
+
+        if (line.rfind("#EXT-X-STREAM-INF", 0) == 0) {
+            pl.is_master = true;
+        } else if (line.rfind("#EXT-X-MEDIA-SEQUENCE:", 0) == 0) {
+            pl.media_sequence = atoi(line.c_str() + line.find(':') + 1);
+        } else if (line.rfind("#EXT-X-TARGETDURATION:", 0) == 0) {
+            pl.target_duration = atoi(line.c_str() + line.find(':') + 1);
+        } else if (line.rfind("#EXT-X-ENDLIST", 0) == 0) {
+            pl.endlist = true;
+        } else if (line.rfind("#EXTINF", 0) == 0) {
+            expect_uri = true;
+        } else if (!line.empty() && line[0] != '#') {
+            if (pl.is_master) {
+                if (pl.first_variant.empty()) pl.first_variant = HlsResolveUrl(base, line);
+            } else if (expect_uri) {
+                if (seq < 0) seq = pl.media_sequence;
+                std::string url = HlsResolveUrl(base, line);
+                if (!url.empty()) pl.segments.push_back({seq++, url});
+                expect_uri = false;
+            }
+        }
+        pos = (eol == std::string::npos) ? text.size() : eol + 1;
+    }
+    return pl.is_master || !pl.segments.empty();
+}
+
+/* ---- MPEG-TS demux: PAT/PMT -> audio PID -> PES -> ADTS frames ---- */
+struct HlsTsDemux {
+    struct Section {
+        bool active = false;
+        int len = 0;
+        int need = 0;
+        uint8_t buf[1200];
+        bool feed(const uint8_t* p, int n)
+        {
+            bool done = false;
+            while (n > 0 && !done) {
+                if (!active) { active = true; len = 0; need = 0; }
+                int take = std::min(n, (int)sizeof(buf) - len);
+                if (take <= 0) { active = false; len = 0; break; }
+                memcpy(buf + len, p, take);
+                len += take; p += take; n -= take;
+                if (need == 0 && len >= 3)
+                    need = 3 + (((buf[1] & 0x0F) << 8) | buf[2]);
+                if (need > 0 && len >= need) done = true;
+            }
+            return done;
+        }
+        void reset() { active = false; len = 0; need = 0; }
+    } pat, pmt;
+
+    int pmt_pid = -1;
+    int audio_pid = -1;
+
+    /* PES header state (audio pid) */
+    bool pes_hdr_pending = false;
+    uint8_t pes_pre[9];
+    int pes_pre_have = 0;
+    int pes_skip = 0;
+
+    /* ADTS carry + TS byte carry */
+    std::vector<uint8_t> adts;
+    uint8_t ts_carry[188];
+    size_t ts_carry_len = 0;
+
+    std::function<void(const uint8_t*, size_t)> out;
+
+    void resetSegment()
+    {
+        pes_hdr_pending = false;
+        pes_pre_have = 0;
+        pes_skip = 0;
+        adts.clear();
+        ts_carry_len = 0;
+    }
+
+    void parsePat(const uint8_t* b, int len)
+    {
+        if (len < 12 || b[0] != 0x00) return;
+        int pid = ((b[10] & 0x1F) << 8) | b[11];
+        if (pid != pmt_pid) {
+            pmt_pid = pid;
+            ESP_LOGI("HLS", "PAT -> PMT pid 0x%x", pid);
+        }
+    }
+
+    void parsePmt(const uint8_t* b, int len)
+    {
+        if (len < 16 || b[0] != 0x02) return;
+        int sec_len = ((b[1] & 0x0F) << 8) | b[2];
+        int sec_end = 3 + sec_len - 4; /* tru CRC32 */
+        int pil = ((b[10] & 0x0F) << 8) | b[11];
+        int i = 12 + pil;
+        while (i + 5 <= sec_end && i + 5 <= len) {
+            int st = b[i];
+            int epid = ((b[i + 1] & 0x1F) << 8) | b[i + 2];
+            int eslen = ((b[i + 3] & 0x0F) << 8) | b[i + 4];
+            ESP_LOGI("HLS", "PMT stream_type 0x%02x pid 0x%x", st, epid);
+            if (st == 0x0F && audio_pid < 0) audio_pid = epid; /* ADTS AAC */
+            i += 5 + eslen;
+        }
+        if (audio_pid >= 0)
+            ESP_LOGI("HLS", "audio PID = 0x%x", audio_pid);
+    }
+
+    void extractAdts()
+    {
+        while (adts.size() >= 7) {
+            size_t s = 0;
+            while (s + 1 < adts.size() &&
+                   !(adts[s] == 0xFF && (adts[s + 1] & 0xF0) == 0xF0 &&
+                     (adts[s + 1] & 0x06) == 0)) {
+                s++;
+            }
+            if (s + 1 >= adts.size()) {
+                /* giu lai byte 0xFF cuoi (co the la dau frame tiep) */
+                size_t keep = (!adts.empty() && adts.back() == 0xFF) ? 1 : 0;
+                size_t drop = (s < adts.size() - keep) ? s : (adts.size() - keep);
+                if (drop > 0) adts.erase(adts.begin(), adts.begin() + drop);
+                return;
+            }
+            if (s > 0) adts.erase(adts.begin(), adts.begin() + s);
+            const uint8_t* h = adts.data();
+            int sf_idx = (h[2] >> 2) & 0x0F;
+            int frame_len = ((h[3] & 0x03) << 11) | (h[4] << 3) | ((h[5] & 0xE0) >> 5);
+            if (sf_idx == 0x0F || frame_len < 7 || frame_len > 8192) {
+                adts.erase(adts.begin()); /* false sync */
+                continue;
+            }
+            if (adts.size() < (size_t)frame_len) return; /* cho them data */
+            if (out) out(adts.data(), (size_t)frame_len);
+            adts.erase(adts.begin(), adts.begin() + frame_len);
+        }
+        if (adts.size() > 16384) adts.clear(); /* mat sync -> reset */
+    }
+
+    void feedPes(const uint8_t* p, int n, bool pusi)
+    {
+        if (pusi) {
+            /* PES moi: bo header (9 byte co dinh + header_data_length).
+             * ADTS frame khong duoc nam qua ranh gioi PES -> xoa frame do. */
+            pes_hdr_pending = true;
+            pes_pre_have = 0;
+            pes_skip = 0;
+            adts.clear();
+        }
+        while (n > 0) {
+            if (pes_hdr_pending) {
+                int need = 9 - pes_pre_have;
+                int take = std::min(need, n);
+                memcpy(pes_pre + pes_pre_have, p, take);
+                pes_pre_have += take; p += take; n -= take;
+                if (pes_pre_have >= 9) {
+                    if (pes_pre[0] == 0x00 && pes_pre[1] == 0x00 && pes_pre[2] == 0x01) {
+                        pes_skip = pes_pre[8]; /* header_data_length */
+                    } else {
+                        pes_skip = 0x0FFFFFFF; /* khong phai PES header -> bo ca PES */
+                    }
+                    pes_hdr_pending = false;
+                }
+                continue;
+            }
+            if (pes_skip > 0) {
+                int take = std::min(pes_skip, n);
+                pes_skip -= take; p += take; n -= take;
+                continue;
+            }
+            adts.insert(adts.end(), p, p + n);
+            p += n; n = 0;
+            extractAdts();
+        }
+    }
+
+    void processPacket(const uint8_t* pkt)
+    {
+        if (pkt[0] != 0x47) return;
+        int pid = ((pkt[1] & 0x1F) << 8) | pkt[2];
+        bool pusi = (pkt[1] & 0x40) != 0;
+        int afc = (pkt[3] >> 4) & 3;
+        if (afc == 0 || afc == 2) return; /* khong co payload */
+        const uint8_t* pay = pkt + 4;
+        int paylen = 184;
+        if (afc == 3) {
+            int afl = pay[0];
+            if (afl + 1 > paylen) return;
+            pay += 1 + afl; paylen -= 1 + afl;
+        }
+        if (paylen <= 0) return;
+
+        if (pid == 0 || (pmt_pid >= 0 && pid == pmt_pid)) {
+            /* PSI section: PUSI -> bo pointer_field */
+            if (pusi && paylen > 0) { pay++; paylen--; }
+            Section& s = (pid == 0) ? pat : pmt;
+            if (s.feed(pay, paylen)) {
+                if (pid == 0) parsePat(s.buf, s.need);
+                else parsePmt(s.buf, s.need);
+                s.reset();
+            }
+        } else if (audio_pid >= 0 && pid == audio_pid) {
+            feedPes(pay, paylen, pusi);
+        }
+    }
+
+    void feed(const uint8_t* data, size_t n)
+    {
+        if (ts_carry_len > 0) {
+            size_t need = 188 - ts_carry_len;
+            size_t take = std::min(need, n);
+            memcpy(ts_carry + ts_carry_len, data, take);
+            ts_carry_len += take; data += take; n -= take;
+            if (ts_carry_len == 188) {
+                processPacket(ts_carry);
+                ts_carry_len = 0;
+            }
+        }
+        while (n >= 188) {
+            processPacket(data);
+            data += 188; n -= 188;
+        }
+        if (n > 0) {
+            memcpy(ts_carry, data, n);
+            ts_carry_len = n;
+        }
+    }
+};
+
+/* Tai 1 segment .ts, day byte qua demux. */
+bool HlsFetchSegment(const std::string& url, HlsTsDemux& demux)
+{
+    auto network = Board::GetInstance().GetNetwork();
+    auto http = network->CreateHttp(0);
+    http->SetTimeout(10000);
+    http->SetHeader("User-Agent", "ESP32-Music-Player/1.0");
+    http->SetHeader("Accept", "*/*");
+    if (!http->Open("GET", url)) {
+        ESP_LOGW("HLS", "segment connect fail: %s", url.c_str());
+        return false;
+    }
+    if (http->GetStatusCode() != 200) {
+        ESP_LOGW("HLS", "segment HTTP %d: %s", http->GetStatusCode(), url.c_str());
+        http->Close();
+        return false;
+    }
+    char buf[4096];
+    int fails = 0;
+    bool clean_eof = false;
+    for (;;) {
+        int n = http->Read(buf, sizeof(buf));
+        if (n == 0) { clean_eof = true; break; }
+        if (n < 0) {
+            /* Read timeout/loi: co the segment bi cut giua chung.
+             * Retry vai lan; neu van loi -> bao that bai de caller
+             * refetch playlist + tai lai segment (seq chua tang). */
+            if (++fails > 3) break;
+            vTaskDelay(pdMS_TO_TICKS(200));
+            continue;
+        }
+        fails = 0;
+        demux.feed((const uint8_t*)buf, (size_t)n);
+    }
+    http->Close();
+    /* Segment ~18 KB, server close sau khi gui het -> can clean EOF.
+     * Thiếu byte = segment cut -> coi nhu fail, se tai lai. */
+    if (!clean_eof) {
+        ESP_LOGW("HLS", "segment %s doc chua tron (eof=%d)", url.c_str(), (int)clean_eof);
+        return false;
+    }
+    return true;
+}
+
+} // namespace
+
+void AudioStreamPlayer::HlsSourceLoop(const std::string& source)
+{
+    ESP_LOGI(TAG, "HLS source bat dau: %s", source.c_str());
+    content_length_ = 0;
+
+    std::string playlist_url = source;
+    std::string text;
+    if (!HlsHttpGetAll(playlist_url, text, 10000)) {
+        ESP_LOGE(TAG, "HLS: khong tai duoc playlist %s", playlist_url.c_str());
+        return;
+    }
+
+    HlsPlaylist pl;
+    if (!HlsParsePlaylist(text, playlist_url, pl)) {
+        ESP_LOGE(TAG, "HLS: playlist khong hop le");
+        return;
+    }
+
+    /* Master playlist -> chon variant dau tien */
+    if (pl.is_master) {
+        if (pl.first_variant.empty()) {
+            ESP_LOGE(TAG, "HLS: master khong co variant");
+            return;
+        }
+        playlist_url = pl.first_variant;
+        ESP_LOGI(TAG, "HLS master -> variant: %s", playlist_url.c_str());
+        if (!HlsHttpGetAll(playlist_url, text, 10000) ||
+            !HlsParsePlaylist(text, playlist_url, pl) || pl.is_master) {
+            ESP_LOGE(TAG, "HLS: variant playlist loi");
+            return;
+        }
+    }
+
+    ESP_LOGI(TAG, "HLS media playlist: %zu segment, seq=%d, td=%ds, endlist=%d",
+             pl.segments.size(), pl.media_sequence, pl.target_duration, (int)pl.endlist);
+
+    /* Demux ~2.7 KB (2 section buffer 1200 B + carry) -> dat tren heap,
+     * khong nam tren stack task (stack chi 12 KB). */
+    auto demux = std::make_unique<HlsTsDemux>();
+    demux->out = [this](const uint8_t* d, size_t n) { PushToBuffer(d, n); };
+
+    int last_seq = -1;
+    int playlist_fails = 0;
+
+    while (is_source_active_ && is_playing_) {
+        /* Phat cac segment moi (seq tang dan) */
+        for (const auto& seg : pl.segments) {
+            if (!is_source_active_ || !is_playing_) break;
+            if (seg.seq <= last_seq) continue;
+            demux->resetSegment();
+            if (!HlsFetchSegment(seg.url, *demux)) {
+                ESP_LOGW(TAG, "HLS: segment seq=%d loi, refetch playlist", seg.seq);
+                break;
+            }
+            last_seq = seg.seq;
+        }
+        if (pl.endlist) break; /* VOD: phat xong */
+
+        /* Live: cho playlist cap nhat roi tai lai. td*400 cu lam mat them
+         * ~300 ms/chu ky so voi nhip segment that -> nguon khong kip bu
+         * FIFO truoc khi het segment -> UDP gap. td*250 van thoai mai. */
+        int delay = std::max(400, pl.target_duration * 250);
+        vTaskDelay(pdMS_TO_TICKS(delay));
+
+        if (!HlsHttpGetAll(playlist_url, text, 10000) ||
+            !HlsParsePlaylist(text, playlist_url, pl)) {
+            playlist_fails++;
+            int backoff = std::min(10000, 1500 * playlist_fails);
+            ESP_LOGW(TAG, "HLS: refetch playlist fail %d, retry %dms",
+                     playlist_fails, backoff);
+            vTaskDelay(pdMS_TO_TICKS(backoff));
+            continue;
+        }
+        playlist_fails = 0;
+    }
+
+    ESP_LOGI(TAG, "HLS source ket thuc, last_seq=%d", last_seq);
 }
 
 /* ================================================================== */
@@ -919,7 +1393,19 @@ void AudioStreamPlayer::PlayLoopCompressed()
 
         int bits  = (dec_info_.bits_per_sample > 0) ? dec_info_.bits_per_sample : 16;
         int chans = (dec_info_.channel > 0) ? dec_info_.channel : 1;
-        int bps   = bits / 8;
+        /* esp_audio_simple_dec luon tra PCM 16-bit va out.buffer duoc cast
+         * int16_t*, nen bytes/sample LUON la 2 bat ke dec_info_ bao gi.
+         * Neu lay bits_per_sample (co stream AAC+/SBR bao 32) thi
+         * total_samples bi chia doi -> moi frame chi phat nua dau, nua sau
+         * bi bo -> tieng bi lap/ngat tung 20 ms. */
+        constexpr int bps = 2;
+        if (bits != 16) {
+            static bool s_bits_warned = false;
+            if (!s_bits_warned) {
+                s_bits_warned = true;
+                ESP_LOGW(TAG, "dec_info bits=%d nhung PCM la 16-bit; dung bps=2", bits);
+            }
+        }
         int total_samples    = out.decoded_size / bps;
         int samples_per_chan = total_samples / chans;
         int frame_ms = (samples_per_chan * 1000) / dec_info_.sample_rate;
@@ -1125,7 +1611,10 @@ void AudioStreamPlayer::CleanupDecoder()
         pcm_out_buffer_size_ = 0;
     }
 
-    dec_out_vec_.clear();
+    /* clear() khong nha capacity: vector AAC co the phinh theo
+     * needed_size. Doi bang vector rong de giai phong that (decoder da
+     * close, lan phat sau resize lai). */
+    std::vector<uint8_t>().swap(dec_out_vec_);
     dec_info_ready_      = false;
     decoder_initialized_ = false;
 

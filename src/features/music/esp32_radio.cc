@@ -10,6 +10,7 @@
 #include "esp32_radio.h"
 #include "board.h"
 #include "audio/audio_codec.h"
+#include "audio/s3_pcm_streamer.h"
 
 #include <esp_log.h>
 #include <algorithm>
@@ -64,8 +65,13 @@ void Esp32Radio::InitializeRadioStations()
      * hoac .aac) — player nay chua ho tro HLS, xem docs/AUDIO_FLOW.md. */
     radio_stations_["VOV1"]         = RadioStation("VOV 1 - Thời sự",                   "http://stream.vovmedia.vn:8001/vov-1",   "Tin tức & thời sự quốc gia",               "News/Talk",            4.5f);
     radio_stations_["VOV2"]         = RadioStation("VOV 2 - Văn hóa & Giáo dục",        "http://stream.vovmedia.vn:8003/vov-2",   "Văn hóa - giáo dục - xã hội",              "Culture/Education",    4.0f);
-    radio_stations_["VOV3"]         = RadioStation("VOV 3 - Âm nhạc & Giải trí",        "https://stream.vovmedia.vn/vov-3",       "Nhạc & giải trí tổng hợp",                 "Music/Entertainment",  4.4f);
-    radio_stations_["VOV5"]         = RadioStation("VOV 5 - Đối ngoại",                 "https://stream.vovmedia.vn/vov5",        "Kênh tiếng Việt & quốc tế",                "International",        4.1f);
+    /* VOV3/VOV5: https://stream.vovmedia.vn chet (TLS fatal alert -0x7780,
+     * ca ESP32 lan PC deu fail). Nguon thay the: audio-lss.vov.vn phat
+     * HLS .m3u8 -> segment .ts (ADTS AAC) qua PLAIN HTTP, khong ton
+     * mbedTLS ~40KB internal RAM. HlsSourceLoop() trong
+     * audio_stream_player.cc doc duoc dinh dang nay. */
+    radio_stations_["VOV3"]         = RadioStation("VOV 3 - Âm nhạc & Giải trí",        "http://audio-lss.vov.vn/live/vov3.m3u8", "Nhạc & giải trí tổng hợp",                 "Music/Entertainment",  4.4f);
+    radio_stations_["VOV5"]         = RadioStation("VOV 5 - Đối ngoại",                 "http://audio-lss.vov.vn/live/vov5.m3u8", "Kênh tiếng Việt & quốc tế",                "International",        4.1f);
     
     /* === VOV Traffic === */
     radio_stations_["VOV_GT_HN"]    = RadioStation("VOV Giao thông Hà Nội",             "https://stream.vovmedia.vn/vovgt-hn",    "Giao thông & đời sống Hà Nội",             "Traffic",              4.7f);
@@ -259,6 +265,10 @@ bool Esp32Radio::PlayUrl(const std::string& radio_url, const std::string& statio
 
     Stop();
 
+    /* Radio la dai truc tuyen: stream PCM sang WROOM duoc phep cho lau
+     * khi HTTP dut (WiFi flap / server reconnect) thay vi chet sau 12 s. */
+    S3PcmStreamer::SetLiveSource(true);
+
     current_station_url_  = radio_url;
     current_station_name_ = station_name.empty() ? "Custom Radio" : station_name;
     station_name_displayed_ = false;
@@ -281,6 +291,9 @@ bool Esp32Radio::PlayUrl(const std::string& radio_url, const std::string& statio
 
 bool Esp32Radio::Stop()
 {
+    /* Tat co live ngay ca khi dang khong phat: stream PCM co the con treo
+     * cho timeout dai, can ve 12 s de gui OPUS_END. */
+    S3PcmStreamer::SetLiveSource(false);
     if (!IsPlaying() && !IsDownloading()) {
         return true;
     }

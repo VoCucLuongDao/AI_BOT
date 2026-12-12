@@ -15,7 +15,6 @@
 #include "ota.h"
 #include "audio_service.h"
 #include "device_state_event.h"
-#include "esp32_music.h"
 #include "esp32_radio.h"
 class AudioStreamPlayer;
 
@@ -81,20 +80,11 @@ public:
     void AddAudioData(AudioStreamPacket&& packet);
     void PlaySound(const std::string_view& sound);
     AudioService& GetAudioService() { return audio_service_; }
-	Esp32Music* GetMusic() { return music_; }
 	Esp32Radio* GetRadio() { return radio_; }
 
     /* ================================================================== */
     /*  Media Player APIs                                                 */
     /* ================================================================== */
-
-    /**
-     * @brief Play online music by song name.
-     * @param song_name   Song name to search for
-     * @param artist_name Optional artist name filter
-     * @return true if playback started
-     */
-    bool PlayMusic(const std::string& song_name, const std::string& artist_name = "");
 
     /**
      * @brief Play a radio station by name.
@@ -112,7 +102,7 @@ public:
     bool PlayRadioUrl(const std::string& url, const std::string& station_name = "");
 
     /**
-     * @brief Stop all media playback (music, radio).
+     * @brief Stop all media playback (radio).
      */
     void StopAllMedia();
 
@@ -144,9 +134,6 @@ public:
     /*  Component Initializers                                            */
     /* ================================================================== */
 
-    /** Initialize online music player and register MCP tools. */
-    bool InitMusic();
-
     /** Initialize internet radio player and register MCP tools. */
     bool InitRadio();
 
@@ -169,7 +156,6 @@ private:
     ListeningMode SelectListeningMode() const;
     std::string last_error_message_;
     AudioService audio_service_;
-    Esp32Music* music_ = nullptr;
     Esp32Radio* radio_ = nullptr;
 
     bool has_server_time_ = false;
@@ -185,46 +171,19 @@ private:
     TaskHandle_t check_new_version_task_handle_ = nullptr;
     TaskHandle_t main_event_loop_task_handle_ = nullptr;
 
-    /* ------------------------------------------------------------------
-     * Tag dieu khien phat noi dung do AI server gui kem text TTS.
-     *
-     * Server (api.tenclass.net) khong goi MCP tool cho nhac/tin tuc ma
-     * chen tag vao chinh text cua cau tra loi, vd:
-     *     "... [STREAM:NEWS:VOV1]"
-     *     "... [STREAM:MUSIC:Nhac Viet Nam bat ky]"
-     * Firmware V0.2 khong hieu tag nay nen AI van bao "dang ket noi may
-     * chu Viet Nam..." ma khong co tieng nao.
-     *
-     * stream_tag_pending_ : phan tag con dang do (server co the tach tag
-     *                       qua 2 cau TTS: "[STREAM:NEWS:" roi "VOV1]").
-     * pending_stream_command_ : lenh da du, cho TTS doc xong moi phat
-     *                       (phat ngay se cat ngang cau noi).
-     * ------------------------------------------------------------------ */
-    std::string stream_tag_pending_;
-    std::string pending_stream_command_;
-
-    /** Cat tag [STREAM:...] khoi text hien thi, gom tag bi tach qua nhieu
-     *  cau va day lenh vao pending_stream_command_. Tra ve text de hien. */
-    std::string HandleStreamTags(const std::string& text);
-    /** Xep lenh "NEWS:<id>" / "MUSIC:<ten bai>" / "STOP" de phat sau TTS. */
-    void QueueStreamCommand(const std::string& command);
-    /** Thuc thi lenh (goi tren main task, chi khi TTS da doc xong). */
-    void DispatchStreamCommand(const std::string& command);
-
     /**
      * @brief Identifies which media component to exclude from stopping.
      * Used by StopOtherMedia() to skip the component about to play.
      */
     enum class MediaComponent : uint8_t {
         kNone     = 0,   ///< Stop all media (no exclusion)
-        kMusic    = 1,   ///< Keep music, stop everything else
-        kRadio    = 2,   ///< Keep radio, stop everything else
+        kRadio    = 1,   ///< Keep radio, stop everything else
     };
 
     /**
      * @brief Stop all active media playback except the specified component.
      *
-     * Centralized media teardown: conditionally stops music and radio.
+     * Centralized media teardown: stops radio when active.
      * Each component is stopped only when currently
      * active. Call with kNone (default) to stop everything.
      *
@@ -232,14 +191,16 @@ private:
      */
     void StopOtherMedia(MediaComponent except = MediaComponent::kNone);
 
-    /* Music (finite/seekable) duoc PAUSE khi bat dau mot luot thoai va
-     * RESUME khi ve idle, thay vi bi huy giua bai. Radio truc tiep van
-     * dung StopOtherMedia(): resume mot stream live sau hang chuc giay se
-     * phat lai audio cu, khong phai "truc tiep" nua. */
-    void PauseMusicForVoice();
-    void ResumeMusicAfterVoice();
     void StopMicTest();
-    bool music_paused_for_voice_ = false;
+
+    /* Marker [STREAM:TYPE:ARG] trong text assistant (server chen de yeu
+     * cau phat media, vd "[STREAM:NEWS:VOV1]"). Marker co the bi cat qua
+     * nhieu sentence_start -> stream_marker_buf_ tich luy phan chua dong.
+     * stream_marker_open_ = dang o giua marker (da thay "[STREAM:" chua
+     * thay "]"). */
+    void HandleStreamMarker(const std::string& spec);
+    std::string stream_marker_buf_;
+    bool stream_marker_open_ = false;
 
     void OnWakeWordDetected();
     void CheckNewVersion(Ota& ota);

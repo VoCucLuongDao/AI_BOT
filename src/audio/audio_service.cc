@@ -14,6 +14,7 @@
 #else
 #include "wake_words/esp_wake_word.h"
 #endif
+#include "s3_pcm_streamer.h"
 
 #define TAG "AudioService"
 
@@ -784,9 +785,20 @@ void AudioService::CheckAndUpdateAudioPowerState() {
     if (input_elapsed > AUDIO_POWER_TIMEOUT_MS && codec_->input_enabled()) {
         codec_->EnableInput(false);
     }
-    if (output_elapsed > AUDIO_POWER_TIMEOUT_MS && codec_->output_enabled()) {
+    /* Duong WROOM (mic test, radio, voice forward Opus) khong di qua
+     * AudioService::Write -> last_output_time_ khong duoc cap nhat.
+     * Neu van tat output sau 15 s thi S3PcmStream het du lieu giua luc
+     * phat -> A2DP rong -> WROOM watchdog ep disconnect ("dut ket noi
+     * BLE thuong xuyen"). Giu output bat khi stream WROOM dang chay. */
+    const bool wroom_stream_active =
+        S3PcmStreamer::IsActive() || S3PcmStreamer::IsVoiceActive();
+    if (output_elapsed > AUDIO_POWER_TIMEOUT_MS && codec_->output_enabled() &&
+        !wroom_stream_active) {
         ESP_LOGW(TAG, "%s Disabling audio output to save power", __func__);
         codec_->EnableOutput(false);
+    } else if (wroom_stream_active && !codec_->output_enabled()) {
+        codec_->EnableOutput(true);
+        last_output_time_ = now;
     }
     if (!codec_->input_enabled() && !codec_->output_enabled()) {
         ESP_LOGW(TAG, "%s Stopping audio power timer", __func__);

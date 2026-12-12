@@ -7,6 +7,12 @@
 #include <esp_err.h>
 #include "board.h"
 
+/* AI server OTA mac dinh (firmware + mqtt/websocket config + activation).
+ * Nguon cau hinh duy nhat - sua tai day, khong qua NVS/web UI.
+ * Da danh gia 2026-12-13: POST tra mqtt api.tenclass.net +
+ * websocket wss://api.tenclass.net/xiaozhi/v1/ + activation code OK. */
+#define DEFAULT_OTA_URL "https://api.tenclass.net/xiaozhi/ota/"
+
 class Ota {
 public:
     Ota();

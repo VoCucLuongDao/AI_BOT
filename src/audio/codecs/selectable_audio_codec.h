@@ -86,14 +86,48 @@ private:
     MicBiquad mic_lp_;                 /* low-pass bac 2 ~4 kHz */
     MicBiquad mic_lp2_;                /* low-pass bac 2 ~4 kHz (bac 4 tong) */
     bool mic_biquad_ready_ = false;
-    /* Noise gate (downward expander) sau band-pass + gain: envelope
-     * follower tren bien do, hysteresis open/close, gain muot de khong
-     * chat tieng. Ap dung cho moi duong doc mic (AI server + WROOM). */
+    /* Speech detector + noise gate + AGC (chay tren tin hieu SAU band-pass).
+     * Nen phong tu thich nghi (noise floor) do bang RMS tung block 5 ms;
+     * chi coi la giong noi khi RMS vuot noise_floor_ theo ty le + hysteresis
+     * + hangover. AGC chi khuech dai khi dang co giong (tran 30 dB), tra ve
+     * 1.0x ngay khi het tieng de khong khuech dai nhieu phong. */
+    void ResetMicProcessing();
     float ng_env_ = 0.0f;              /* envelope bien do (16-bit scale) */
     float ng_gain_ = 0.0f;             /* gain gate hien tai (muot) */
     bool ng_open_ = false;             /* trang thai cong */
     float mic_gain_linear_ = 1.0f;    /* gain tuyen tinh, cache theo dB */
     float mic_gain_db_ = -1.0f;       /* gia tri dB lan cache gan nhat */
+    float agc_gain_ = 1.0f;           /* gain AGC dong */
+    float agc_peak_ = 0.0f;           /* dinh bien do da lam muot (peak-hold) */
+    float agc_target_ = 1.0f;         /* gain AGC muc tieu (cap nhat moi block) */
+    float noise_floor_ = 0.0f;        /* RMS nen phong tu thich nghi */
+    float mic_last_rms_ = 0.0f;       /* RMS block gan nhat (chan doan) */
+    bool noise_floor_ready_ = false;
+    int noise_init_blocks_left_ = 0;  /* 80 ms dau: do nen, chua mo gate */
+    float noise_init_sum_rms_ = 0.0f;
+    float speech_rms_ = 0.0f;         /* trung vi RMS 9 block (~45 ms) */
+    float speech_hist_[11] = {};      /* ring buffer RMS block 5 ms (= kSpeechMedianBlocks) */
+    int speech_hist_pos_ = 0;
+    int speech_hist_count_ = 0;
+    bool speech_active_ = false;
+    int speech_onset_blocks_ = 0;
+    int speech_hold_blocks_ = 0;
+    /* Tich luy RMS/peak theo block 5 ms (120 mau @24 kHz) xuyen qua cac lan
+     * Read (frame 480/512 mau khong chia het cho nhau). */
+    int mic_blk_n_ = 0;
+    float mic_blk_sq_ = 0.0f;
+    float mic_blk_peak_ = 0.0f;
+    /* Warmup sau khi bat RX / doi kenh: bo vai frame dau (nhieu khoi dong
+     * I2S/mic lam AGC/gate bam nham) va xuat im. */
+    bool mic_reset_pending_ = true;
+    int mic_warmup_left_ = 0;
+    int64_t mic_last_read_us_ = 0;
+    /* Kenh INMP441 da chon (0=L, 1=R); -1 = chua khoa duoc tin hieu hop
+     * le. Khoa co hysteresis de nhieu random o slot floating khong lam
+     * dao kenh lien tuc (gay "xet"/nhieu trang). */
+    int mic_chan_ = -1;
+    int mic_chan_bad_frames_ = 0;
+    int mic_chan_switch_frames_ = 0;
     /* Scratch buffer doc I2S: cap 1 lan, dung lai moi Read. Tranh malloc/
      * free ~7.7 KB x 50 lan/s gay churn heap. Read chi chay tren 1
      * consumer tai 1 thoi diem. Cap trong INTERNAL RAM (khong phai PSRAM):

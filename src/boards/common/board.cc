@@ -261,11 +261,16 @@ class XiaozhiAIIoTEs3n28p : public WifiBoard {
     static SelectableAudioCodec audio_codec(
         AUDIO_INPUT_SAMPLE_RATE, AUDIO_OUTPUT_SAMPLE_RATE,
         SelectableAudioCodec::Pins{
-            .bclk   = INMP441_I2S_BCLK,   /* GPIO5: BCLK chung mic+loa */
-            .ws     = INMP441_I2S_WS,     /* GPIO7: WS  chung mic+loa */
-            .din    = INMP441_I2S_DIN,    /* GPIO6: mic INMP441 */
-            .dout   = MAX98357_I2S_DOUT,  /* GPIO8: MAX98357 */
-            .amp_sd = MAX98357_SD_MODE_PIN, /* GPIO1: shutdown amp */
+            /* Bus mic INMP441 - I2S0 RX (GPIO5/7/6) */
+            .bclk     = INMP441_I2S_BCLK,
+            .ws       = INMP441_I2S_WS,
+            .din      = INMP441_I2S_DIN,
+            .dout     = GPIO_NUM_NC,          /* khong dung: xem spk_dout */
+            /* Bus loa MAX98357 - I2S1 TX (GPIO38/39/40), tach khoi mic */
+            .spk_bclk = MAX98357_I2S_BCLK,
+            .spk_ws   = MAX98357_I2S_WS,
+            .spk_dout = MAX98357_I2S_DOUT,
+            .amp_sd   = MAX98357_SD_MODE_PIN, /* GPIO1: shutdown amp */
         });
     return &audio_codec;
   }

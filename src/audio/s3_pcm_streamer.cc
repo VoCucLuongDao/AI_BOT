@@ -28,7 +28,7 @@ namespace {
 constexpr char TAG[] = "S3PcmStream";
 
 /* PCM mic: 24000 Hz mono 16-bit (SelectableAudioCodec doc INMP441 24 kHz,
- * da qua bandpass + gain) -> encode Opus -> TCP -> WROOM.
+ * da qua bandpass + gain) -> encode Opus -> SPI -> WROOM.
  * Mono 24 kHz: WROOM resample len 44.1k stereo cho A2DP; tiet kiem RAM +
  * CPU ca 2 ben (opus CELT fixed-point alloca ti le theo sample/frame). */
 constexpr int      kOutRate      = 24000;
@@ -36,22 +36,23 @@ constexpr int      kOutChannels  = 1;
 constexpr int      kOpusFrameSamples = 480;    /* 20 ms @ 24 kHz / kenh */
 constexpr size_t   kOpusFramePcmBytes =
     kOpusFrameSamples * kOutChannels * sizeof(int16_t);   /* 960 B mono */
-constexpr int      kOpusBitrate  = 32000;      /* bps mono: 24 kbps (ban cu) du
-                                                  cho giong noi nhung hiss/tap
-                                                  am bi Opus nen thanh "suoi
-                                                  nuoc"; 32 kbps sach hon, van
-                                                  chi ~80 B/goi 20 ms */
+constexpr int      kOpusBitrate  = CONFIG_WROOM_VOICE_BITRATE;
 constexpr size_t   kOpusOutBytes = 512;        /* 1 frame Opus toi da */
 constexpr size_t   kFifoBytes    = 32 * 1024;  /* ~0.7 s PCM 24k mono (PSRAM) — giam lap day internal RAM neu PSRAM bi pha mui */
-/* FIFO rieng cho nguon nhac/radio (PushPcm): chi can hap thu jitter, KHONG
- * can dem 2 s. Task drain dung nhip 20 ms/frame nen moi backlog deu la do
- * tre VINH VIEN (FIFO luon day -> PushPcm block moi lan ghi). 24 KB ~ 0.5 s:
- * du jitter, giam do tre va giam doan audio cu con lai khi doi bai. */
-constexpr size_t   kPcmFifoBytes = 24 * 1024;
+/* FIFO rieng cho nguon nhac/radio (PushPcm): HLS phat theo cum ~2 s/segment
+ * + playlist refetch -> PCM den theo dot, khong phai deu. FIFO nho (24 KB ~
+ * 0.5 s) khong hap thu duoc do giat nay -> encoder doi FIFO -> mat frame SPI
+ * 200-2500 ms -> WROOM underrun -> tieng giat (do thuc te tren VOV3 HLS).
+ * 96 KB ~ 2 s: du dem dot HLS, van nam trong PSRAM (con ~4 MB free).
+ * Doi lai: backlog = tre them ~1.5-2 s so voi truoc (radio khong quan
+ * trong; voice AI van uu tien nho VoiceStreamBlocking). */
+constexpr size_t   kPcmFifoBytes = 160 * 1024;
 /* Nguong "giu trong" cua FIFO: PushPcm block khi phan con trong < bytes +
- * 12 KB, tuc FIFO chi giu ~50 % (~0.25 s). Truoc day de day 100 % -> tre
- * ~0.5 s va producer bi chan tung dot 100+ ms. */
-constexpr size_t   kPcmFifoHighWaterFree = 12 * 1024;
+ * 40 KB (~25 % FIFO) => FIFO thuong giu ~3.3 s audio. 96 KB/12 KB truoc
+ * day khong du cho VOV (shotcast/HLS burst + playlist refetch): sau ~1
+ * phut FIFO day -> block 5 s -> drop -> "VOV phat mot thoi gian bi giat
+ * lac". PSRAM con >4 MB nen 160 KB khong dang ke. */
+constexpr size_t   kPcmFifoHighWaterFree = 40 * 1024;
 
 /* Stack task phai chua opus_encode (CELT fixed-point, alloca ~20-25 KB
  * o 24 kHz mono). Uu tien PSRAM stack de tiet kiem internal RAM:
@@ -85,12 +86,12 @@ constexpr TickType_t kShortSleepTicks   = 1;
 volatile bool s_stop_requested;
 volatile bool s_active;
 volatile bool s_paused;
-volatile bool s_drop_opus_data;   /* debug: encode nhung khong gui TCP */
+volatile bool s_drop_opus_data;   /* debug: encode nhung khong gui SPI */
 
 /* Chan doan stall: dem MicStep cham/tra 0 va SendPcmPacket cham, in ra
  * moi ~5 s. Stall da gap: 'goi' dung yen 2-4 s trong khi send path khong
  * bao gio EAGAIN -> can biet thoi gian ket trong MicStep (i2s read) hay
- * send (mutex/TCP). */
+ * send (mutex/SPI). */
 uint32_t s_dbg_mic_calls;
 uint32_t s_dbg_mic_zero;
 uint32_t s_dbg_mic_slow;      /* MicStep > 30 ms */
@@ -221,21 +222,24 @@ struct PcmFifo {
 /* Cung encoder 24 kHz mono voi mic, nhung du lieu do AudioCodec::Write
  * day vao (PushPcm) thay vi doc I2S. FIFO + mutex rieng vi producer la
  * task audio player, khong phai task stream. */
-constexpr int      kPcmBitrate       = 48000;   /* bps mono: 48 kbps cho nhac/radio.
-                                                  Truoc la 32 kbps (du cho giong noi)
-                                                  -> nhac/radio nghe "hiss/mo". 48 kbps
-                                                  van chi ~120 B/goi 20 ms, khong dang ke
-                                                  tren TCP noi bo. */
+constexpr int      kPcmBitrate       = CONFIG_WROOM_PCM_BITRATE;
 /* Complexity 3 giong nhu mic stream: do duoc complexity 5 > 20 ms/frame
  * tren S3 -> vuot chu ky 20 ms, task chiem 100% CPU va TWDT ban. */
 constexpr int      kPcmComplexity    = 3;
 constexpr int      kPcmIdleStopMs    = 12000;   /* het nhac -> OPUS_END */
-constexpr int64_t  kPcmPushWaitMaxUs = 5000000; /* chan an toan: 5 s */
+/* Dai truc tuyen: HTTP stream dut do WiFi flap / server dong ket noi la
+ * chuyen thuong — SourceDataLoop tu noi lai va PCM se chay tiep. Timeout
+ * 12 s cu giet stream giua chung (log: "PCM -> WROOM xong: 4949 goi (het
+ * du lieu)" sau ~99 s phat VOV1). Cho toi da 10 phut; khi user Stop()
+ * radio, Esp32Radio xoa co live -> timeout 12 s thuong ket thuc stream. */
+constexpr int      kPcmIdleStopLiveMs = 600000;
+constexpr int64_t  kPcmPushWaitMaxUs = 8000000; /* chan an toan: 8 s (truoc 5 s -> drop khi burst HLS) */
 constexpr int64_t  kPcmLaunchRetryUs = 3000000; /* 3 s sau khi launch fail */
 
 PcmFifo            s_pcm_fifo;                  /* 24 kHz mono, PSRAM */
 SemaphoreHandle_t  s_pcm_mutex;
 volatile bool      s_pcm_source;      /* true = task dang phuc vu s_pcm_fifo */
+volatile bool      s_pcm_live;        /* true = nguon la dai truc tuyen */
 volatile bool      s_pcm_restart;     /* phai gui lai OPUS_START */
 volatile bool      s_pcm_launching;   /* dang tao task, tranh launch trung */
 volatile bool      s_voice_active;    /* voice AI dang forward Opus */
@@ -601,12 +605,12 @@ void RunMicStream() {
     BtLink::ResetOpusA2dpReady();
     if (s_drop_opus_data) {
         /* Bisect: bo luon OPUS_START -> WROOM khong nhan gi, RX status
-         * cung khong co -> stream = thuan encoder+mic+I2S, zero TCP. */
+         * cung khong co -> stream = thuan encoder+mic+I2S, zero SPI. */
         ESP_LOGW(TAG, "pcmtx drop: bo OPUS_START, stream chi encode local");
     } else if (!BtLink::SendPcmPacket(BT_LINK_MSG_OPUS_START, opus_start,
                                      sizeof(opus_start))) {
         ESP_LOGE(TAG, "Khong gui duoc OPUS_START toi WROOM");
-        web_console::Notify("[PCM] WROOM chua ket noi TCP - kiem tra WROOM da bat va cung AP AI_BOT.");
+        web_console::Notify("[PCM] WROOM chua ket noi SPI - kiem tra WROOM da bat va day SPI.");
         opus_encoder_destroy(opus_enc);
         heap_caps_free(fifo.buf);
         return;
@@ -615,16 +619,16 @@ void RunMicStream() {
      * ring da san sang) truoc khi bom OPUS_DATA: neu bom som, ring WROOM
      * day va mat ~0.5-2 s audio dau. Timeout 5 s phong truong hop A2DP
      * loi/token lac -> van stream nhu cu. */
-    /* Abort som neu TCP toi WROOM roi giua chung: khong the nhan
+    /* Abort som neu link SPI toi WROOM mat giua chung: khong the nhan
      * 'opus:a2dp-ready' nua, stream OPUS_DATA cung se fail. */
-    for (int i = 0; i < 250 && !s_drop_opus_data &&
+    for (int i = 0; i < 120 && !s_drop_opus_data &&
                         !BtLink::OpusA2dpReady() &&
                         !BtLink::WroomTcpConnected() &&
                         !s_stop_requested; ++i) {
         vTaskDelay(pdMS_TO_TICKS(20));
     }
     if (!BtLink::WroomTcpConnected() && !s_stop_requested) {
-        ESP_LOGW(TAG, "TCP toi WROOM roi truoc khi A2DP ready; dung stream");
+        ESP_LOGW(TAG, "Link SPI toi WROOM mat truoc khi A2DP ready; dung stream");
         web_console::Notify("[PCM] Mat ket noi WROOM; da dung stream.");
         BtLink::SendPcmPacket(BT_LINK_MSG_PCM_STOP, nullptr, 0);
         opus_encoder_destroy(opus_enc);
@@ -639,8 +643,8 @@ void RunMicStream() {
     uint64_t bytes_sent = 0;
     bool failed = false;
     bool logged_first_frame = false;
-    /* Theo doi phien TCP toi WROOM: khi WROOM chu dong mat ket noi (WiFi
-     * chop / reboot) roi tu noi lai, decoder phia WROOM da stop -> phai
+    /* Theo doi phien link SPI toi WROOM: khi WROOM chu dong mat ket noi
+     * (reboot / day roi) roi tu noi lai, decoder phia WROOM da stop -> phai
      * gui lai OPUS_START truoc khi bom DATA tiep. Stream KHONG chet: van
      * lay mic + encode theo nhip, frame trong luc mat link bi drop. */
     uint32_t link_epoch = BtLink::ConnectionEpoch();
@@ -706,7 +710,7 @@ void RunMicStream() {
      * encode doc thang tu do, chi Skip head - khong memcpy. Wrap quanh
      * cuoi buffer (~1 lan/2 s) hoac frame le thi moi qua opus_pcm. */
     auto drain_one_frame = [&]() -> bool {
-        /* TCP toi WROOM dang down: bo luon opus_encode (tiet kiem ~25%
+        /* Link SPI toi WROOM dang down: bo luon opus_encode (tiet kiem ~25%
          * CPU0 trong suot outage co the keo dai phut) - mic van duoc doc
          * vao FIFO o nhanh MicStep, frame PCM nay discard, pace 20ms ben
          * duoi giu nhip de FIFO khong phinh. */
@@ -737,7 +741,7 @@ void RunMicStream() {
                                   opus_out, kOpusOutBytes);
         }
         if (enc_len < 0) {
-            /* Rate-limit: loi lap lai hang chuc lan/s se ngam UART va
+            /* Rate-limit: loi lap lai hang chuc lan/s se ngam bus SPI va
              * tao churn log; chi can vai mau de chan doan. */
             static int s_enc_err_count = 0;
             if (++s_enc_err_count <= 3 || (s_enc_err_count % 100) == 0) {
@@ -749,11 +753,11 @@ void RunMicStream() {
         if (enc_len == 0) {
             return true;    /* frame rong: bo qua, khong huy stream */
         }
-        /* Debug bisect: 'pcmtx drop' -> bo qua send TCP, chi encode. Dung
-         * de tach thu pham heap corrupt giua duong lwIP/TCP va encoder. */
+        /* Debug bisect: 'pcmtx drop' -> bo qua send SPI, chi encode. Dung
+         * de tach thu pham heap corrupt giua duong SPI va encoder. */
         if (!s_drop_opus_data) {
             if (!BtLink::WroomTcpConnected()) {
-                /* TCP dang down: van encode + pace, frame nay drop. */
+                /* Link SPI dang down: van encode + pace, frame nay drop. */
                 if (!link_was_down) {
                     link_was_down = true;
                     link_down_since_us = esp_timer_get_time();
@@ -762,7 +766,7 @@ void RunMicStream() {
             } else {
                 const uint32_t epoch = BtLink::ConnectionEpoch();
                 if (epoch != link_epoch) {
-                    /* Session TCP moi: decoder WROOM da reset -> OPUS_START
+                    /* Session link moi: decoder WROOM da reset -> OPUS_START
                      * lai, neu khong frame DATA bi bo "chua co OPUS_START".
                      * Chi commit epoch SAU KHI START gui duoc: fail thi
                      * frame sau lai thu, khong bao gio DATA truoc START. */
@@ -776,11 +780,11 @@ void RunMicStream() {
                             : 0;
                         char note[96];
                         std::snprintf(note, sizeof(note),
-                                      "[PCM] WROOM TCP moi - da gui lai OPUS_START, stream tiep tuc (mat link %llds).",
+                                      "[PCM] WROOM link moi - da gui lai OPUS_START, stream tiep tuc (mat link %llds).",
                                       static_cast<long long>(down_s));
                         web_console::Notify(note);
                     } else {
-                        /* TCP rot dung luc nay: khong giet stream, danh dau
+                        /* Link rot dung luc nay: khong giet stream, danh dau
                          * down - frame sau se thu OPUS_START lai. */
                         link_was_down = true;
                         link_down_since_us = esp_timer_get_time();
@@ -801,8 +805,8 @@ void RunMicStream() {
                         }
                     }
                     if (!pcm_sent && BtLink::WroomTcpConnected()) {
-                        /* TCP van up ma send loi -> loi that, huy stream
-                         * nhu cu. Neu TCP vua rot thi frame sau di nhanh
+                        /* Link van up ma send loi -> loi that, huy stream
+                         * nhu cu. Neu link vua rot thi frame sau di nhanh
                          * link_was_down. */
                         return false;
                     }
@@ -822,7 +826,7 @@ void RunMicStream() {
         bytes_sent += static_cast<uint64_t>(enc_len);
         }
         /* 1 frame = 20 ms audio. vTaskDelayUntil ngu that su theo tick;
-         * neu tre qua (WiFi/encode) thi bo qua phan bu de khong burst. */
+         * neu tre qua (SPI/encode) thi bo qua phan bu de khong burst. */
         vTaskDelayUntil(&next_wake, kFrameTicks);
         if (xTaskGetTickCount() - next_wake > kMaxPacingLagTicks) {
             next_wake = xTaskGetTickCount();
@@ -859,15 +863,19 @@ void RunMicStream() {
         MicStepTimed(mic_buf, fifo);
 
         /* Debug stall 5 s/lan: mic_* = so lan doc mic cham/tra rong,
-         * send_* = SendPcmPacket cham. Phan biet stall do I2S hay TCP. */
+         * send_* = SendPcmPacket cham. Phan biet stall do I2S hay SPI. */
         const int64_t now_us = esp_timer_get_time();
         if (now_us - s_dbg_last_us >= 5000000) {
             s_dbg_last_us = now_us;
             ESP_LOGI(TAG,
-                     "dbg: mic %u lan (%u rong, %u cham>%ldms max), send cham %u (max %ldms)",
+                     "dbg: mic %u lan (%u rong, %u cham>%ldms max %ldms), "
+                     "send cham %u (max %ldms), FIFO %u B (~%ld ms audio)",
                      (unsigned)s_dbg_mic_calls, (unsigned)s_dbg_mic_zero,
                      (unsigned)s_dbg_mic_slow, (long)(s_dbg_mic_max_us / 1000),
-                     (unsigned)s_dbg_send_slow, (long)(s_dbg_send_max_us / 1000));
+                     (long)(s_dbg_mic_max_us / 1000),
+                     (unsigned)s_dbg_send_slow, (long)(s_dbg_send_max_us / 1000),
+                     (unsigned)fifo.len,
+                     (long)(fifo.len / 48));   /* 48 B/ms @ 24k mono 16-bit */
             s_dbg_mic_calls = s_dbg_mic_zero = s_dbg_mic_slow = 0;
             s_dbg_send_slow = 0;
             s_dbg_mic_max_us = s_dbg_send_max_us = 0;
@@ -967,9 +975,12 @@ void RunPcmStream() {
         return true;
     };
     send_start();
-    /* Cho A2DP stream that su (toi da 5 s) truoc khi bom DATA: neu bom som
-     * ring WROOM day -> mat ~0.5-2 s dau. Loi/timeout thi van thu tiep. */
-    for (int i = 0; i < 250 && !BtLink::OpusA2dpReady() &&
+    /* Cho A2DP stream that su truoc khi bom DATA: neu bom som ring WROOM
+     * day -> mat ~0.5-2 s dau. Nhung timeout 5 s cu lam radio "tre" ~5 s
+     * moi lan bat (log that: cho FIFO max 4725 ms, user thay dung yen).
+     * WROOM bao ready trong <500 ms khi khoe; qua 2.4 s thi cu bom - frame
+     * toi som bi WROOM drop co seq/PLC dem, hon la im lang 5 s. */
+    for (int i = 0; i < 120 && !BtLink::OpusA2dpReady() &&
                         BtLink::WroomTcpConnected() && !s_stop_requested; ++i) {
         vTaskDelay(pdMS_TO_TICKS(20));
     }
@@ -984,6 +995,7 @@ void RunPcmStream() {
     int64_t enc_max_us = 0;
     int64_t diag_last_us = esp_timer_get_time();
     uint64_t diag_packets = 0;
+    int64_t send_max_us = 0;         /* SPI send cham nhat (chan doan) */
     while (!s_stop_requested) {
         if (s_paused) {
             vTaskDelay(pdMS_TO_TICKS(20));
@@ -996,7 +1008,7 @@ void RunPcmStream() {
             next_wake = xTaskGetTickCount();
             continue;
         }
-        /* TCP moi (WROOM reconnect) hoac bi yeu cau restart (voice vua
+        /* Link moi (WROOM reconnect) hoac bi yeu cau restart (voice vua
          * ket thuc): OPUS_START lai truoc khi bom DATA. */
         const uint32_t epoch = BtLink::ConnectionEpoch();
         if (epoch != link_epoch) {
@@ -1029,8 +1041,9 @@ void RunPcmStream() {
              * thu lai vong sau. */
             if (fifo_ok && last_push_us > 0 &&
                 esp_timer_get_time() - last_push_us >
-                    static_cast<int64_t>(kPcmIdleStopMs) * 1000) {
-                break;   /* het nhac */
+                    static_cast<int64_t>(
+                        s_pcm_live ? kPcmIdleStopLiveMs : kPcmIdleStopMs) * 1000) {
+                break;   /* het nhac / dai da dung han */
             }
             vTaskDelay(kShortSleepTicks);
             next_wake = xTaskGetTickCount();
@@ -1045,10 +1058,15 @@ void RunPcmStream() {
             enc_max_us = enc_dt;
         }
         if (enc_len > 0 && start_sent && BtLink::WroomTcpConnected()) {
+            const int64_t send_t0 = esp_timer_get_time();
             if (BtLink::SendPcmPacket(BT_LINK_MSG_OPUS_DATA, out,
                                       static_cast<size_t>(enc_len))) {
                 ++packets;
                 ++diag_packets;
+            }
+            const int64_t send_dt = esp_timer_get_time() - send_t0;
+            if (send_dt > send_max_us) {
+                send_max_us = send_dt;
             }
         }
         vTaskDelayUntil(&next_wake, kFrameTicks);
@@ -1062,13 +1080,15 @@ void RunPcmStream() {
         }
         const int64_t now_us = esp_timer_get_time();
         if (now_us - diag_last_us >= 5000000) {
-            /* udp drop: so datagram S3 khong gui duoc (TX queue/lwIP het
-             * bo nho). So voi "mat" trong dong "[wroom] opus:" cua WROOM:
-             * drop thap + mat cao = mat tren song WiFi, khong phai S3. */
+            /* spi drop: so frame OPUS_DATA S3 khong gui duoc (mutex/READY
+             * timeout/SPI loi). So voi "mat" trong dong "[wroom] opus:" cua
+             * WROOM: drop thap + mat cao = mat tren day SPI, khong phai S3. */
             ESP_LOGI(TAG,
-                     "pcm 5s: %llu goi, enc max %lld ms, cho FIFO max %lld ms, "
-                     "FIFO %u/%u B, udp drop %u, stack HWM %u B, int free %u/%u",
+                     "pcm 5s: %llu goi, enc max %lld ms, send max %lld ms, "
+                     "cho FIFO max %lld ms, "
+                     "FIFO %u/%u B, spi drop %u, stack HWM %u B, int free %u/%u",
                      (unsigned long long)diag_packets, (long long)(enc_max_us / 1000),
+                     (long long)(send_max_us / 1000),
                      (long long)(s_pcm_wait_max_us / 1000),
                      (unsigned)s_pcm_fifo.len, (unsigned)s_pcm_fifo.cap,
                      (unsigned)BtLink::PcmUdpDropCount(),
@@ -1079,6 +1099,7 @@ void RunPcmStream() {
             diag_last_us = now_us;
             diag_packets = 0;
             enc_max_us = 0;
+            send_max_us = 0;
             s_pcm_wait_max_us = 0;
         }
     }
@@ -1352,6 +1373,10 @@ bool S3PcmStreamer::PushPcm(const int16_t* data, int samples,
     return pushed == bytes;
 }
 
+void S3PcmStreamer::RequestRestart() {
+    s_pcm_restart = true;
+}
+
 void S3PcmStreamer::FlushPcm() {
     if (s_pcm_mutex == nullptr) {
         return;
@@ -1378,6 +1403,13 @@ void S3PcmStreamer::SetVoiceActive(bool active) {
     s_voice_active = active;
 }
 
+void S3PcmStreamer::SetLiveSource(bool live) {
+    s_pcm_live = live;
+    /* Chuyen che do khi stream dang cho: reset moc idle de task khong
+     * ket thuc ngay theo timeout cua che do cu (vd vua Stop radio). */
+    s_pcm_last_push_us = esp_timer_get_time();
+}
+
 void S3PcmStreamer::Stop() {
     if (!s_active) {
         return;
@@ -1385,10 +1417,28 @@ void S3PcmStreamer::Stop() {
     s_stop_requested = true;
     s_paused = false;
     BtLink::SendPcmPacket(BT_LINK_MSG_PCM_STOP, nullptr, 0);
+    /* Cho task stream thoat han truoc khi tra ve: Stop() duoc goi ngay
+     * truoc lenh COMMAND (vd test-mp3) hoac lenh doi nguon; neu task con
+     * song, no co the ban not OPUS_START/OPUS_DATA sau PCM_STOP -> WROOM
+     * mo lai A2DP/decoder sai luc. */
+    for (int i = 0; i < 200 && s_active; ++i) {
+        vTaskDelay(pdMS_TO_TICKS(10));
+    }
+    if (!s_active) {
+        /* Gui lai PCM_STOP sau khi task da thoat (idempotent) de khong con
+         * goi stream nao den WROOM sau lenh nay. */
+        BtLink::SendPcmPacket(BT_LINK_MSG_PCM_STOP, nullptr, 0);
+    } else {
+        ESP_LOGW(TAG, "Stop: task stream chua thoat sau 2 s (van gui PCM_STOP)");
+    }
 }
 
 void S3PcmStreamer::SetPaused(bool paused) {
     s_paused = paused;
+}
+
+bool S3PcmStreamer::IsVoiceActive() {
+    return s_voice_active;
 }
 
 bool S3PcmStreamer::IsActive() {

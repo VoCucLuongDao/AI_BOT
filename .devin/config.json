@@ -1,0 +1,32 @@
+{
+  // AI_BOT — project-level Devin config
+  "permissions": {
+    "allow": [
+      "Read(**)",
+      "Exec(git status)",
+      "Exec(git diff)",
+      "Exec(git log)",
+      "Exec(git show)",
+      "Exec(git branch)",
+      "Exec(git checkout HEAD -- scripts)",
+      "Exec(pio run -e esp32-s3-n16r8-idf)",
+      "Exec(pio device list)",
+      "Exec(pio pkg list)",
+      "Exec(python --version)",
+      "Exec(ls)",
+      "Exec(dir)"
+    ],
+    "ask": [
+      "Exec(pio run -e esp32-s3-n16r8-idf -t upload)",
+      "Exec(pio device monitor)",
+      "Exec(esptool.py)"
+    ],
+    "deny": [
+      "Write(sdkconfig.esp32-s3-n16r8-idf)",
+      "Write(managed_components/**)",
+      "Write(.pio/**)",
+      "Exec(git push)",
+      "Exec(git reset --hard)"
+    ]
+  }
+}

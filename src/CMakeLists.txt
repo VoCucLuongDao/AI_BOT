@@ -9,10 +9,7 @@ set(SOURCES "audio/audio_codec.cc"
             "audio/codecs/dummy_audio_codec.cc"
             "audio/codecs/selectable_audio_codec.cc"
             "features/music/audio_stream_player.cc"
-            "features/music/lyric_manager.cc"
-            "features/music/esp32_music.cc"
             "features/music/esp32_radio.cc"
-            "features/music/free_music.cc"
             "audio/processors/audio_debugger.cc"
             "led/single_led.cc"
             "led/circular_strip.cc"
@@ -29,6 +26,8 @@ set(SOURCES "audio/audio_codec.cc"
             "link/ble_store.cc"
             "audio/s3_pcm_streamer.cc"
             "system/system_info.cc"
+            "wifi/wifi_station.cc"
+            "wifi/ssid_manager.cc"
             "application.cc"
             "ota/ota.cc"
             "ota/ota_server.cc"
@@ -40,7 +39,7 @@ set(SOURCES "audio/audio_codec.cc"
             "main.cc"
             )
 
-set(INCLUDE_DIRS "." "web" "link" "ota" "mcp" "system" "assets" "display" "audio" "protocols" "features/music" "mdns")
+set(INCLUDE_DIRS "." "web" "link" "ota" "mcp" "system" "assets" "display" "audio" "protocols" "features/music" "mdns" "wifi")
 
 # Add board common files
 file(GLOB BOARD_COMMON_SOURCES ${CMAKE_CURRENT_SOURCE_DIR}/boards/common/*.cc)
@@ -198,7 +197,7 @@ endif()
 idf_component_register(SRCS ${SOURCES}
                     EMBED_FILES ${LANG_SOUNDS} ${COMMON_SOUNDS} ${WEB_BROWSERS} ${WEB_UI}
                     INCLUDE_DIRS ${INCLUDE_DIRS}
-                    REQUIRES spiffs
+                    REQUIRES spiffs 78__esp-opus esp_driver_spi esp_driver_uart esp_driver_gpio
                     WHOLE_ARCHIVE
                     )
 

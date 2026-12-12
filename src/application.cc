@@ -15,10 +15,10 @@
 #include "wifi_utils.h"
 #include "features/mcp_server_features.h"
 #include "features/music/audio_stream_player.h"
-#include "features/music/free_music.h"
 #include "web/web_console.h"
 #include "web/web_server.h"
 #include <cmath>
+#include <cctype>
 #include <cstring>
 #include <esp_log.h>
 #include <cJSON.h>
@@ -170,7 +170,7 @@ void Application::CheckNewVersion(Ota& ota) {
         auto display = board.GetDisplay();
         display->SetStatus(Lang::Strings::CHECKING_NEW_VERSION);
 
-        std::string url = CONFIG_OTA_URL;
+        std::string url = DEFAULT_OTA_URL;
         if (!ota.CheckVersion(url)) {
             retry_count++;
             if (retry_count >= MAX_RETRY) {
@@ -475,7 +475,8 @@ void Application::Start() {
     board.StartNetwork();
 
     /* Web console + HTTP server: thay UART console cu. web_server::Start()
-     * cung khoi dong BtLink (SoftAP AI_BOT + TCP :3333 cho WROOM) va heap
+     * cung khoi dong BtLink (SoftAP AI_BOT cho web UI + link SPI full-duplex
+     * toi WROOM) va heap
      * watchdog nam trong web_console::Init(). Chay sau StartNetwork de
      * lwip san sang, tranh crash httpd_start. */
     web_console::Init();
@@ -491,7 +492,6 @@ void Application::Start() {
     }
 
     // Initialize media components and register their MCP tools
-    InitMusic();
     InitRadio();
 
     // Update the status bar immediately to show the network state
@@ -632,28 +632,6 @@ void Application::StartAiServer() {
             } else if (strcmp(state->valuestring, "stop") == 0) {
                 Schedule([this]() {
                     text_query_pending_ = false;
-                    /* AI vua gui tag [STREAM:...] trong cau tra loi: phat
-                     * noi dung do ngay khi TTS doc xong (phat som hon se
-                     * cat ngang cau noi) va dong phien thoai lai. */
-                    if (!pending_stream_command_.empty()) {
-                        std::string command;
-                        command.swap(pending_stream_command_);
-                        text_query_active_ = false;
-                        /* Luot bi ngat (nguoi dung noi xen / bam nut) thi
-                         * khong phat nua — tranh tu mo radio sau khi bi cat. */
-                        if (aborted_) {
-                            ESP_LOGW(TAG, "STREAM tag '%s' bo qua (luot bi ngat)", command.c_str());
-                        } else {
-                            if (device_state_ == kDeviceStateSpeaking) {
-                                if (protocol_ && protocol_->IsAudioChannelOpened()) {
-                                    protocol_->SendStopListening();
-                                }
-                                SetDeviceState(kDeviceStateIdle);
-                            }
-                            DispatchStreamCommand(command);
-                            return;
-                        }
-                    }
                     if (text_query_active_) {
                         text_query_active_ = false;
                         if (device_state_ == kDeviceStateSpeaking) {
@@ -676,12 +654,45 @@ void Application::StartAiServer() {
                 auto text = cJSON_GetObjectItem(root, "text");
                 if (cJSON_IsString(text)) {
                     Schedule([this, display, message = std::string(text->valuestring)]() {
-                        /* Cat tag [STREAM:...] khoi text hien thi va gom tag
-                         * bi tach qua nhieu cau TTS (HandleStreamTags). */
-                        std::string shown = HandleStreamTags(message);
-                        ESP_LOGI(TAG, "<< %s", shown.c_str());
+                        ESP_LOGI(TAG, "<< %s", message.c_str());
+                        /* Loc marker [STREAM:TYPE:ARG] khoi text hien thi:
+                         * marker co the bi cat qua nhieu sentence (da gap
+                         * "... [STREAM:NEWS:" roi "VOV1]"). */
+                        std::string shown;
+                        size_t pos = 0;
+                        while (pos < message.size()) {
+                            if (stream_marker_open_) {
+                                const size_t close = message.find(']', pos);
+                                if (close == std::string::npos) {
+                                    stream_marker_buf_ += message.substr(pos);
+                                    if (stream_marker_buf_.size() > 96) {
+                                        stream_marker_buf_.clear();
+                                        stream_marker_open_ = false;
+                                    }
+                                    pos = message.size();
+                                    break;
+                                }
+                                stream_marker_buf_ +=
+                                    message.substr(pos, close - pos);
+                                HandleStreamMarker(stream_marker_buf_);
+                                stream_marker_buf_.clear();
+                                stream_marker_open_ = false;
+                                pos = close + 1;
+                                continue;
+                            }
+                            const size_t open = message.find("[STREAM:", pos);
+                            if (open == std::string::npos) {
+                                shown += message.substr(pos);
+                                pos = message.size();
+                                break;
+                            }
+                            shown += message.substr(pos, open - pos);
+                            stream_marker_open_ = true;
+                            stream_marker_buf_.clear();
+                            pos = open + 8;   /* strlen("[STREAM:") */
+                        }
                         if (shown.empty()) {
-                            return;
+                            return;   /* toan bo cau la marker -> khong hien thi */
                         }
                         display->SetChatMessage("assistant", shown.c_str());
                         // Keep AI captions visible in the web chat as well.
@@ -798,174 +809,6 @@ void Application::Schedule(std::function<void()> callback) {
         main_tasks_.push_back(std::move(callback));
     }
     xEventGroupSetBits(event_group_, MAIN_EVENT_SCHEDULE);
-}
-
-/* ==================================================================
- *  [STREAM:...] — tag phat noi dung do AI server gui kem text
- *
- * Server khong goi MCP tool cho nhac/tin tuc ma chen tag vao chinh text
- * cua cau tra loi, vd:
- *     "Moi ban lang nghe nhe. [STREAM:NEWS:VOV1]"
- *     "Moi ban thuong thuc. [STREAM:MUSIC:Nhac Viet Nam bat ky]"
- * Firmware V0.2 khong hieu tag nay -> AI van noi "minh dang ket noi may
- * chu Viet Nam" nhung khong co tieng nao (log 12/2026).
- *
- * Tag co the bi tach qua 2 cau TTS ("[STREAM:NEWS:" roi "DIEMTINNHANH]")
- * nen phai gom lai o stream_tag_pending_; tag chi duoc phat khi TTS da
- * doc xong cau cuoi (xem xu ly "tts"/"stop").
- * ================================================================== */
-
-namespace {
-
-constexpr size_t kMaxPendingTagBytes = 96;
-
-std::string ToUpperAscii(std::string s) {
-    for (auto& c : s) {
-        if (c >= 'a' && c <= 'z') {
-            c = static_cast<char>(c - 'a' + 'A');
-        }
-    }
-    return s;
-}
-
-/* tail = phan text bat dau tu '[' va CHUA co ']' dong lai.
- * true neu day co the la dau cua mot tag "[STREAM:...". */
-bool IsStreamTagPrefix(const std::string& tail) {
-    if (tail.size() < 2 || tail[0] != '[') {
-        return false;
-    }
-    static const char kMagic[] = "STREAM:";   // khong tinh '[' va ']'
-    const std::string upper = ToUpperAscii(tail.substr(1));
-    const size_t n = upper.size() < sizeof(kMagic) - 1 ? upper.size() : sizeof(kMagic) - 1;
-    return upper.compare(0, n, kMagic, n) == 0;
-}
-
-std::string TrimAscii(const std::string& s) {
-    size_t begin = 0;
-    size_t end = s.size();
-    while (begin < end && (s[begin] == ' ' || s[begin] == '\t' || s[begin] == '\r' || s[begin] == '\n')) {
-        ++begin;
-    }
-    while (end > begin && (s[end - 1] == ' ' || s[end - 1] == '\t' || s[end - 1] == '\r' || s[end - 1] == '\n')) {
-        --end;
-    }
-    return s.substr(begin, end - begin);
-}
-
-}  // namespace
-
-std::string Application::HandleStreamTags(const std::string& text) {
-    std::string work = stream_tag_pending_;
-    stream_tag_pending_.clear();
-    work += text;
-
-    std::string shown;
-    size_t pos = 0;
-    while (pos < work.size()) {
-        const size_t open = work.find('[', pos);
-        if (open == std::string::npos) {
-            shown.append(work, pos, std::string::npos);
-            break;
-        }
-        shown.append(work, pos, open - pos);
-
-        const size_t close = work.find(']', open + 1);
-        if (close == std::string::npos) {
-            const std::string tail = work.substr(open);
-            if (IsStreamTagPrefix(tail) && tail.size() <= kMaxPendingTagBytes) {
-                /* Tag con dang do -> giu lai cho cau sau, khong hien thi. */
-                stream_tag_pending_ = tail;
-            } else {
-                /* Khong phai tag (hoac tag hong/qua dai) -> text thuong. */
-                shown += tail;
-            }
-            break;
-        }
-
-        const std::string tag = work.substr(open, close - open + 1);
-        if (ToUpperAscii(tag).rfind("[STREAM:", 0) == 0) {
-            /* Bo "[STREAM:" o dau va "]" o cuoi. */
-            QueueStreamCommand(tag.substr(8, tag.size() - 9));
-        } else {
-            shown += tag;
-        }
-        pos = close + 1;
-    }
-    return shown;
-}
-
-void Application::QueueStreamCommand(const std::string& command) {
-    const std::string trimmed = TrimAscii(command);
-    if (trimmed.empty()) {
-        return;
-    }
-    pending_stream_command_ = trimmed;
-    ESP_LOGI(TAG, "STREAM tag: '%s' (phat sau khi TTS doc xong)", trimmed.c_str());
-    web_console::Notify("STREAM: " + trimmed);
-}
-
-void Application::DispatchStreamCommand(const std::string& command) {
-    const size_t sep = command.find(':');
-    const std::string kind = ToUpperAscii(
-        TrimAscii(sep == std::string::npos ? command : command.substr(0, sep)));
-    const std::string value = TrimAscii(
-        sep == std::string::npos ? std::string() : command.substr(sep + 1));
-
-    ESP_LOGI(TAG, "DispatchStream: kind='%s' value='%s'", kind.c_str(), value.c_str());
-
-    if (kind == "NEWS" || kind == "RADIO" || kind == "LIVE") {
-        /* Chi VOV1 (8001), VOV2 (8003), VOV Mekong (8059) va Ha Noi FM
-         * 90/96 con phat duoc; VOV3/VOV5/VOV GT/VOV4 chi con HLS nen
-         * khong phat duoc -> map ve kenh song gan nhat (xem docs/RADIO.md). */
-        const std::string upper = ToUpperAscii(value);
-        const char* station = "VOV1";     // mac dinh: thoi su / tin tuc
-        if (upper.find("VOV2") != std::string::npos) {
-            station = "VOV2";
-        } else if (upper.find("MEKONG") != std::string::npos) {
-            station = "VOV_MEKONG";
-        } else if (upper.find("HANOI90") != std::string::npos) {
-            station = "HANOI90";
-        } else if (upper.find("HANOI96") != std::string::npos) {
-            station = "HANOI96";
-        } else if (upper.find("VOV3") != std::string::npos) {
-            /* VOV3 = nhac & giai tri (chi con HLS) -> KALI SAIGON (nhac Viet,
-             * AAC+ 32 kbps). KHONG dung HANOI90: 320 kbps = 40 KB/s, S3 chi
-             * nhan duoc ~26 KB/s khi vua keo HTTP vua day Opus len WROOM ->
-             * mat goi/PLC (tieng re) roi server cat ket noi (im han). */
-            station = "KALI_SAIGON";
-        } else if (upper.find("KALI") != std::string::npos) {
-            station = "KALI_SAIGON";
-        } else if (upper.find("REPLAY") != std::string::npos ||
-                   upper.find("TINNHANH") != std::string::npos) {
-            station = "REPLAY_NEWS";
-        } else if (upper.find("RFI") != std::string::npos) {
-            station = "RFI_VN";
-        }
-        if (upper != station) {
-            ESP_LOGW(TAG, "STREAM:NEWS '%s' -> phat dai '%s' (kenh goc khong phat duoc)",
-                     value.c_str(), station);
-        }
-        PlayRadio(station);
-        return;
-    }
-
-    if (kind == "MUSIC" || kind == "SONG") {
-        /* Khong bao gio chuyen sang dai FM khi nguoi dung xin mot BAI NHAC.
-         * PlayMusic() tu chon nguon: server nhac rieng (/stream_pcm) neu da
-         * cau hinh, khong thi tim tren nguon nhac mien phi (Deezer). */
-        if (!PlayMusic(value)) {
-            ESP_LOGW(TAG, "STREAM:MUSIC '%s' that bai", value.c_str());
-            web_console::Notify("Khong phat duoc nhac: kiem tra ket noi WiFi roi thu lai");
-        }
-        return;
-    }
-
-    if (kind == "STOP" || kind == "PAUSE") {
-        StopAllMedia();
-        return;
-    }
-
-    ESP_LOGW(TAG, "STREAM tag khong ho tro: '%s'", command.c_str());
 }
 
 // The Main Event Loop controls the chat state and websocket connection
@@ -1189,8 +1032,7 @@ bool Application::SetMicTestEnabled(bool enable) {
             web_console::Notify("Mic test not started: AI conversation is active.");
             return;
         }
-        PauseMusicForVoice();
-        StopOtherMedia(MediaComponent::kMusic);
+        StopOtherMedia();
         AudioCodec* codec = Board::GetInstance().GetAudioCodec();
         if (codec != nullptr &&
             codec->GetAudioOutputType() == AudioOutputType::kWroom) {
@@ -1210,7 +1052,6 @@ void Application::StopMicTest() {
         codec->GetAudioOutputType() == AudioOutputType::kWroom) {
         S3PcmStreamer::FlushPcm();
     }
-    ResumeMusicAfterVoice();
 }
 
 void Application::SetDeviceState(DeviceState state) {
@@ -1234,17 +1075,15 @@ void Application::SetDeviceState(DeviceState state) {
     led->OnStateChanged();
     // Stop all active media when leaving idle state
     if (previous_state == kDeviceStateIdle && state != kDeviceStateIdle) {
-        /* Nhac: pause de nghe tiep sau khi tra loi xong. Radio truc tiep:
-         * stop (resume sau hang chuc giay se phat lai audio cu). */
-        PauseMusicForVoice();
-        StopOtherMedia(MediaComponent::kMusic);
+        /* Radio truc tiep: stop (resume sau hang chuc giay se phat lai
+         * audio cu). */
+        StopOtherMedia();
     } else if (state == kDeviceStateIdle && previous_state != kDeviceStateIdle) {
         /* Ket thuc luot: dong Opus stream sang WROOM + nha quyen PCM cho
          * nhac/radio/mic test. Thieu buoc nay thi sau mot luot hoi dap co
          * "voice dang chiem stream" bi ket -> radio khong bao gio phat lai
          * (da gap: AI tra loi "da mo VOV1" nhung loa im). */
         audio_service_.ResetDecoder();
-        ResumeMusicAfterVoice();
         /* Reset output sample rate ve gia tri goc de tranh loi resampler
          * khi phat nhac/radio o sample rate khac (vd 48000 Hz). */
         auto codec = Board::GetInstance().GetAudioCodec();
@@ -1637,55 +1476,6 @@ void Application::PlaySound(const std::string_view& sound) {
  * Media Player API Implementations
  * ================================================================== */
 
-bool Application::PlayMusic(const std::string& song_name, const std::string& artist_name) {
-    if (!music_) {
-        ESP_LOGW(TAG, "Music module not available");
-        return false;
-    }
-
-    // Stop other media before playing music
-    StopOtherMedia(MediaComponent::kMusic);
-
-    // Ensure device is idle before starting playback
-    EnsureIdleForMedia();
-
-    ESP_LOGI(TAG, "PlayMusic: song='%s' artist='%s'", song_name.c_str(), artist_name.c_str());
-
-    /* 1) Server nhac rieng (/stream_pcm) — CHI khi nguoi dung da cau hinh.
-     * Mac dinh DEFAULT_MUSIC_URL (xiaozhishop.xyz:5005) da chet tu 12/2026
-     * (timeout), nen khong goi de khoi treo 15-30 s truoc khi phat. */
-    Settings settings("wifi", false);
-    if (!settings.GetString("music_url").empty() &&
-        music_->Download(song_name, artist_name)) {
-        ESP_LOGI(TAG, "PlayMusic: server nhac -> %s", music_->GetDownloadResult().c_str());
-        return true;
-    }
-
-    /* 2) Nguon nhac mien phi (Deezer public API, khong can key/server).
-     * Gioi han cua API mien phi: moi bai chi 30 giay. */
-    FreeMusic::Track track;
-    const bool any_song = FreeMusic::IsAnySongRequest(song_name);
-    std::string query = song_name;
-    if (!any_song && !artist_name.empty()) {
-        query += " " + artist_name;
-    }
-    bool found = any_song ? FreeMusic::Random(track) : FreeMusic::Search(query, track);
-    if (!found && !any_song) {
-        /* Khong tim thay dung ten bai -> van phat mot bai bat ky, con hon
-         * tra loi "khong phat duoc". */
-        ESP_LOGW(TAG, "PlayMusic: khong tim thay '%s' -> phat bai bat ky", song_name.c_str());
-        found = FreeMusic::Random(track);
-    }
-    if (found && music_->StartStreaming(track.url)) {
-        ESP_LOGI(TAG, "PlayMusic: Deezer 30s '%s - %s'", track.title.c_str(), track.artist.c_str());
-        web_console::Notify("Nhac (Deezer, 30 giay): " + track.title + " - " + track.artist);
-        return true;
-    }
-
-    ESP_LOGE(TAG, "PlayMusic: khong co nguon nhac nao phat duoc");
-    return false;
-}
-
 bool Application::PlayRadio(const std::string& station_name) {
     if (!radio_) {
         ESP_LOGW(TAG, "Radio module not available");
@@ -1723,8 +1513,44 @@ void Application::StopAllMedia() {
     StopOtherMedia();
 }
 
+/* Marker [STREAM:TYPE:ARG] trong cau tra loi cua assistant: server dung
+ * de yeu cau phat media ma khong can goi MCP tool (da gap
+ * "[STREAM:NEWS:VOV1]" -> assistant noi "Moi ban lang nghe" nhung
+ * khong co gi phat). TYPE: NEWS/radio -> phat dai.
+ * ARG co the la ten dai/bai hoac URL http. */
+void Application::HandleStreamMarker(const std::string& spec) {
+    const size_t colon = spec.find(':');
+    if (colon == std::string::npos || colon == 0 || colon + 1 >= spec.size()) {
+        ESP_LOGW(TAG, "Stream marker khong hop le: '%s'", spec.c_str());
+        return;
+    }
+    std::string type = spec.substr(0, colon);
+    std::string arg = spec.substr(colon + 1);
+    /* Bo khoang trang 2 dau arg. */
+    const auto first = arg.find_first_not_of(" \t");
+    const auto last = arg.find_last_not_of(" \t");
+    arg = (first == std::string::npos) ? "" : arg.substr(first, last - first + 1);
+    if (arg.empty()) {
+        return;
+    }
+    for (auto& ch : type) {
+        ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+    }
+    ESP_LOGI(TAG, "Stream marker: type=%s arg=%s", type.c_str(), arg.c_str());
+    web_console::Notify("Stream marker: " + type + " -> " + arg);
+
+    if (type == "news" || type == "radio") {
+        if (arg.rfind("http", 0) == 0) {
+            PlayRadioUrl(arg, arg);
+        } else {
+            PlayRadio(arg);
+        }
+    } else {
+        ESP_LOGW(TAG, "Stream marker type khong ho tro: '%s'", type.c_str());
+    }
+}
+
 bool Application::IsMediaPlaying() const {
-    if (music_ && music_->IsPlaying()) return true;
     if (radio_ && radio_->IsPlaying()) return true;
     return false;
 }
@@ -1775,49 +1601,9 @@ bool Application::EnsureIdleForMedia() {
  * StopOtherMedia — centralized media teardown
  * ------------------------------------------------------------------ */
 void Application::StopOtherMedia(MediaComponent except) {
-    if (except != MediaComponent::kMusic && music_ && music_->IsPlaying()) {
-        ESP_LOGI(TAG, "StopOtherMedia: stopping music");
-        music_->StopStreaming();
-    }
     if (except != MediaComponent::kRadio && radio_ && radio_->IsPlaying()) {
         ESP_LOGI(TAG, "StopOtherMedia: stopping radio");
         radio_->Stop();
-    }
-}
-
-/* Nhac PAUSE (khong stop) suot luot tro chuyen: AudioStreamPlayer::PauseStream
- * chan PlayLoop -> PCM ngung day vao codec -> stream Opus toi WROOM tam dung
- * theo idle-timeout, resume lai dung cho cu. Radio khong pause: stream live
- * resume sau hang chuc giay se phat audio cu -> van StopOtherMedia(). */
-void Application::PauseMusicForVoice() {
-    if (music_paused_for_voice_ || music_ == nullptr) {
-        return;
-    }
-    if (music_->IsPlaying() && !music_->IsPaused()) {
-        music_->PauseStream();
-        music_paused_for_voice_ = true;
-        ESP_LOGI(TAG, "Music paused for voice (resume when back to idle)");
-    }
-}
-
-void Application::ResumeMusicAfterVoice() {
-    if (!music_paused_for_voice_) {
-        return;
-    }
-    /* Radio dang phat (user doi sang radio trong luc tro chuyen): KHONG
-     * resume nhac. Neu resume, hai nguon cung day PCM vao S3PcmStreamer ->
-     * tron tieng + giat. */
-    if (radio_ != nullptr && radio_->IsPlaying()) {
-        music_paused_for_voice_ = false;
-        ESP_LOGI(TAG, "Music not resumed: radio is playing");
-        return;
-    }
-    music_paused_for_voice_ = false;
-    /* ResumeStream tu kiem tra is_playing_: neu user da stop/het bai trong
-     * luc tro chuyen thi khong bat lai nham. */
-    if (music_ != nullptr) {
-        music_->ResumeStream();
-        ESP_LOGI(TAG, "Music resumed after voice");
     }
 }
 
@@ -1838,22 +1624,6 @@ void Application::SetupAudioPlayerCallback(AudioStreamPlayer* player) {
 /* ==================================================================
  * Component Initializers
  * ================================================================== */
-
-bool Application::InitMusic() {
-    music_ = new Esp32Music();
-    if (!music_) {
-        ESP_LOGE(TAG, "InitMusic: allocation failed");
-        return false;
-    }
-
-    auto codec = Board::GetInstance().GetAudioCodec();
-    music_->Initialize(codec);
-    SetupAudioPlayerCallback(music_);
-
-    McpFeatureTools::RegisterMusicTools(music_);
-    ESP_LOGI(TAG, "InitMusic: online music player ready");
-    return true;
-}
 
 bool Application::InitRadio() {
     radio_ = new Esp32Radio();
